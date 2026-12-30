@@ -187,6 +187,41 @@ struct M2PatchEngineAndRollbackTests {
         #expect(regPreview.afterText.contains("\"Enable SDL\"=dword:00000001"))
         #expect(regPreview.afterText.contains("\"Map Controllers\"=dword:00000001"))
 
+        let controlSetURL = tmp.appending(path: "controlset-system.reg")
+        let controlSetOriginal = """
+        WINE REGISTRY Version 2
+
+        [System\\\\ControlSet001\\\\Services\\\\winebus] 1735249852
+        "DisableHidraw"=dword:00000000
+        """
+        try controlSetOriginal.write(to: controlSetURL, atomically: true, encoding: .utf8)
+        let controlPreview = try UniversalPacks.previewDualSenseWinebusPack(systemRegURL: controlSetURL)
+        #expect(controlPreview.afterText.contains("[System\\\\ControlSet001\\\\Services\\\\winebus]"))
+        #expect(!controlPreview.afterText.contains("[System\\\\CurrentControlSet\\\\Services\\\\winebus]"))
+        #expect(controlPreview.afterText.contains("\"Enable SDL\"=dword:00000001"))
+        #expect(controlPreview.afterText.contains("\"Map Controllers\"=dword:00000001"))
+        #expect(controlPreview.afterText.contains("\"DisableHidraw\"=dword:00000001"))
+
+        let bothSetsURL = tmp.appending(path: "bothsets-system.reg")
+        let bothSetsOriginal = """
+        WINE REGISTRY Version 2
+
+        [System\\\\CurrentControlSet\\\\Services\\\\winebus] 1735249852
+        "DisableHidraw"=dword:00000001
+        "Enable SDL"=dword:00000001
+        "Map Controllers"=dword:00000001
+
+        [System\\\\ControlSet001\\\\Services\\\\winebus] 1735249852
+        "DisableHidraw"=dword:00000000
+        """
+        try bothSetsOriginal.write(to: bothSetsURL, atomically: true, encoding: .utf8)
+        let bothPreview = try UniversalPacks.previewDualSenseWinebusPack(systemRegURL: bothSetsURL)
+        #expect(!bothPreview.isAlreadyCompliant)
+        let controlSlice = bothPreview.afterText.components(separatedBy: "[System\\\\ControlSet001\\\\Services\\\\winebus]").last ?? ""
+        #expect(controlSlice.contains("\"Enable SDL\"=dword:00000001"))
+        #expect(controlSlice.contains("\"Map Controllers\"=dword:00000001"))
+        #expect(controlSlice.contains("\"DisableHidraw\"=dword:00000001"))
+
         // Rollback removes newly created user.cfg and restores cpURL/cxURL/regURL byte-for-byte!
         let receipt = try store.rollback(snapshotID: snap.id)
         #expect(receipt.removedNewFileCount == 1)
