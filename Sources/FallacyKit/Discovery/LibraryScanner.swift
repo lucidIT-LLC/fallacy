@@ -58,7 +58,7 @@ public enum LibraryScanner {
         return normalized.contains("/Library/Containers/") || normalized.contains("/Library/Group Containers/")
     }
 
-    public static func scanLibraries(_ roots: LibraryRootStore) -> [DiscoveredGame] {
+    public static func scanLibraries(_ roots: LibraryRootStore, includeInstalledFolders: Bool = true) -> [DiscoveredGame] {
         var found: [DiscoveredGame] = []
         var seenIDs: Set<String> = []
         for path in roots.libraryRootPaths {
@@ -67,10 +67,8 @@ public enum LibraryScanner {
                 found.append(enrich(game))
             }
         }
-        if roots.includeDefaultRoots {
-            for game in GameSettingsLocator.scanInstalledGameFolders() where seenIDs.insert(game.id).inserted {
-                found.append(enrich(game))
-            }
+        if includeInstalledFolders, roots.includeDefaultRoots {
+            return GameCatalog.discover(roots: roots)
         }
         return found.sorted { $0.title < $1.title }
     }
@@ -188,7 +186,7 @@ public enum LibraryScanner {
         }
         for (_, configs) in groupedNative {
             guard let first = configs.first else { continue }
-            let inferred = inferProfile(from: configs, fallbackName: first.deletingLastPathComponent().lastPathComponent)
+            let inferred = inferProfile(from: configs, fallbackName: GameCatalog.titleFromSettingsPath(first.path))
             let isMAS = configs.contains { isMASContainerPath($0.path) }
             let gameRoot = first.deletingLastPathComponent().path
             results.append(DiscoveredGame(
@@ -247,6 +245,7 @@ public enum LibraryScanner {
                 continue
             }
             let name = fileURL.lastPathComponent.lowercased()
+            if GameCatalog.shouldSkipSettingsPath(fileURL.path) { continue }
             guard knownConfigFilenames.contains(name) || GameSettingsLocator.isRecognizedSettingsFile(fileURL) else { continue }
             // Avoid grabbing unrelated system.xml files outside Rockstar/RDR2 or test fixtures
             if name == "system.xml" {

@@ -25,6 +25,18 @@ public struct ChatTuningModelProposal: Sendable {
     }
 }
 
+public struct ChatTuningTurn: Sendable, Equatable {
+    public let request: String
+    public let summary: String
+    public let changes: [String]
+
+    public init(request: String, summary: String, changes: [String]) {
+        self.request = request
+        self.summary = summary
+        self.changes = changes
+    }
+}
+
 public struct ChatTuningProposal: Sendable, Equatable {
     public let summary: String
     public let changes: [GameSettingsChange]
@@ -67,9 +79,12 @@ public enum ChatTuningError: Error, LocalizedError, Sendable, Equatable {
 /// In-app chat tuning driven only by on-device Apple Foundation Models.
 public struct ChatTuningEngine: Sendable {
     public static let instructions = """
-    You tune Mac game settings. Propose changes only to keys listed in RECOGNIZED SETTINGS.
-    Leave every other key alone. Do not invent keys. Keep the same value type.
-    Prefer small, safe graphics and display changes that match the player's request.
+    You tune Mac game settings. Players often ask for a goal, such as "make this run smoother" or "make it look better", not only a literal setting name.
+    For a smoother goal, prefer safer performance changes: cap a high frame rate, turn on vsync if that helps, and lower expensive graphics options that already exist.
+    For a better-looking goal, raise existing quality options a step without inventing keys.
+    If the player follows up with "a bit less" or "a bit more", adjust the previous proposal in that direction.
+    Propose changes only to keys listed in RECOGNIZED SETTINGS. Leave every other key alone.
+    Do not invent keys. Keep the same value type. Prefer small, safe changes.
     If you do not recognize a setting for the request, propose no change for it.
     Reply with a short summary and the exact keys and values to change.
     """
@@ -80,7 +95,9 @@ public struct ChatTuningEngine: Sendable {
         request: String,
         document: GameSettingsDocument,
         snapshot: HardwareSnapshot,
-        profile: GameTuningProfile? = nil
+        profile: GameTuningProfile? = nil,
+        conversation: [ChatTuningTurn] = [],
+        otherDocuments: [GameSettingsDocument] = []
     ) async throws -> ChatTuningProposal {
         guard WasOnDeviceModel.isAvailable else {
             throw ChatTuningError.unavailable
@@ -95,7 +112,9 @@ public struct ChatTuningEngine: Sendable {
             request: request,
             document: document,
             snapshot: snapshot,
-            profile: profile
+            profile: profile,
+            conversation: conversation,
+            otherDocuments: otherDocuments
         )
         let session = LanguageModelSession(instructions: Self.instructions)
         let response = try await session.respond(to: prompt, generating: ChatTuningModelProposal.self)
@@ -122,7 +141,13 @@ public struct ChatTuningEngine: Sendable {
             guard !key.isEmpty, !value.isEmpty else { continue }
             raw.append("\(key)=\(value)")
             if recognized.contains(key) || recognized.contains(where: { $0.hasSuffix(".\(key)") || $0.hasSuffix("|\(key)") }) {
-                updates[key] = value
+                let current = document.valuesByKey[key]
+                    ?? document.entries.first(where: { $0.key.hasSuffix(".\(key)") || $0.key.hasSuffix("|\(key)") })?.value
+                    ?? ""
+                let cleaned = sanitizeProposedValue(value, current: current)
+                if !cleaned.isEmpty {
+                    updates[key] = cleaned
+                }
             }
         }
         let report = GameSettingsValidator.validate(
@@ -145,24 +170,41 @@ public struct ChatTuningEngine: Sendable {
         request: String,
         document: GameSettingsDocument,
         snapshot: HardwareSnapshot,
-        profile: GameTuningProfile?
+        profile: GameTuningProfile?,
+        conversation: [ChatTuningTurn] = [],
+        otherDocuments: [GameSettingsDocument] = []
     ) -> String {
         var lines: [String] = []
         lines.append("PLAYER REQUEST:")
         lines.append(request)
+        lines.append("This may be a goal such as running smoother or looking better, or a follow-up such as a bit less.")
         lines.append("")
+        if !conversation.isEmpty {
+            lines.append("RECENT CONVERSATION FOR THIS GAME:")
+            for turn in conversation.suffix(4) {
+                let changeText = turn.changes.isEmpty ? "no accepted changes" : turn.changes.joined(separator: "; ")
+                lines.append("- Player: \(turn.request)")
+                lines.append("  Fallacy: \(turn.summary) [\(changeText)]")
+            }
+            lines.append("")
+        }
         lines.append(WasTriageEngine.buildGroundedContext(snapshot: snapshot, activeProfile: profile))
         lines.append("")
         lines.append("SETTINGS FILE: \(document.url.lastPathComponent) (\(document.format.rawValue))")
+        if !otherDocuments.isEmpty {
+            lines.append("OTHER SETTINGS FILES FOR THIS GAME:")
+            for other in otherDocuments.prefix(4) {
+                lines.append("- \(other.url.lastPathComponent) (\(other.format.rawValue), \(other.entries.count) keys)")
+            }
+        }
         lines.append("RECOGNIZED SETTINGS:")
-        let listed = document.entries.filter { !$0.key.contains(".") && !$0.key.contains("|") }
-        let keys = listed.isEmpty ? document.entries : listed
-        for entry in keys.prefix(80) {
+        let selected = relevantEntries(document: document, request: request, conversation: conversation, limit: 60)
+        for entry in selected {
             let hint = entry.commentHint.map { " // \($0)" } ?? ""
             lines.append("- \(entry.key) = \(entry.value) [\(entry.kind.rawValue)]\(hint)")
         }
-        if keys.count > 80 {
-            lines.append("- … \(keys.count - 80) more recognized keys omitted")
+        if selected.count < document.entries.count {
+            lines.append("- … \(document.entries.count - selected.count) less relevant keys omitted")
         }
         if let profile {
             lines.append("")
@@ -171,5 +213,62 @@ public struct ChatTuningEngine: Sendable {
         lines.append("")
         lines.append("Return only keys from RECOGNIZED SETTINGS. Leave the rest unchanged.")
         return lines.joined(separator: "\n")
+    }
+
+    public static func relevantEntries(
+        document: GameSettingsDocument,
+        request: String,
+        conversation: [ChatTuningTurn] = [],
+        limit: Int = 60
+    ) -> [GameSettingsEntry] {
+        let requestText = ([request] + conversation.suffix(4).map(\.request)).joined(separator: " ").lowercased()
+        let tokens = Set(requestText.split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 2 })
+        let graphics = ["motion", "blur", "vsync", "shadow", "texture", "fov", "fps", "msaa", "aniso", "quality", "resolution", "refresh", "ssao", "lod", "gamma", "hdr", "aa", "fxaa", "smaa"]
+        let scored = document.entries.map { entry -> (GameSettingsEntry, Int) in
+            let haystack = (entry.key + " " + (entry.commentHint ?? "")).lowercased()
+            var score = 0
+            if graphics.contains(where: { haystack.contains($0) }) { score += 8 }
+            if tokens.contains(where: { haystack.contains($0) }) { score += 10 }
+            if requestText.contains("smooth") || requestText.contains("fps") || requestText.contains("perform") {
+                if ["fps", "vsync", "shadow", "msaa", "quality", "blur"].contains(where: { haystack.contains($0) }) { score += 6 }
+            }
+            if requestText.contains("look") || requestText.contains("better") {
+                if ["quality", "texture", "shadow", "aniso", "ssao"].contains(where: { haystack.contains($0) }) { score += 6 }
+            }
+            if entry.key.contains(".") || entry.key.contains("|") { score += 2 }
+            if ["volume", "subtitle", "invert", "mouse", "voice"].contains(where: { haystack.contains($0) }) { score -= 4 }
+            return (entry, score)
+        }
+        let ranked = scored.sorted { lhs, rhs in
+            if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+            return lhs.0.key < rhs.0.key
+        }
+        return Array(ranked.prefix(limit).map(\.0))
+    }
+
+    public static func sanitizeProposedValue(_ raw: String, current: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        while let first = value.first, ",:=".contains(first) {
+            value = String(value.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        while value.hasSuffix(";") || value.hasSuffix(")") {
+            value = String(value.dropLast()).trimmingCharacters(in: .whitespaces)
+        }
+        let lowered = value.lowercased()
+        switch current.lowercased() {
+        case "on", "off":
+            if ["true", "yes", "1"].contains(lowered) { return "on" }
+            if ["false", "no", "0"].contains(lowered) { return "off" }
+        case "true", "false":
+            if ["on", "yes", "1"].contains(lowered) { return "true" }
+            if ["off", "no", "0"].contains(lowered) { return "false" }
+        case "0", "1":
+            if ["true", "yes", "on"].contains(lowered) { return "1" }
+            if ["false", "no", "off"].contains(lowered) { return "0" }
+        default:
+            break
+        }
+        return value
     }
 }

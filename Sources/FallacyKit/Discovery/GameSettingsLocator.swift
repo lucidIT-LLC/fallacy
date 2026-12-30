@@ -69,7 +69,7 @@ public enum GameSettingsLocator {
         if games.isEmpty {
             games = LibraryScanner.scanLibraries(roots)
         }
-        games.append(contentsOf: scanInstalledGameFolders(home: FileManager.default.homeDirectoryForCurrentUser))
+        games = GameCatalog.deduplicated(games)
 
         var located: [LocatedGameSettings] = []
         var seen: Set<String> = []
@@ -121,6 +121,7 @@ public enum GameSettingsLocator {
 
     public static func isRecognizedSettingsFile(_ url: URL) -> Bool {
         if LibraryScanner.isMASContainerPath(url.path) { return false }
+        if GameCatalog.shouldSkipSettingsPath(url.path) { return false }
         let name = url.lastPathComponent.lowercased()
         if recognizedFilenames.contains(name) { return true }
         if name.hasPrefix("videoconfig") && name.hasSuffix(".cfg") { return true }
@@ -147,7 +148,8 @@ public enum GameSettingsLocator {
             "/half-life",
             "/black ops",
             "/bo3",
-            "/applications/",
+            "/half-life 2",
+            "/plague tale",
         ]
         return tokens.contains { lower.contains($0) }
     }
@@ -178,54 +180,43 @@ public enum GameSettingsLocator {
     public static func scanInstalledGameFolders(
         home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> [DiscoveredGame] {
-        var games: [DiscoveredGame] = []
-        let appFolders = [
-            home.appending(path: "Applications"),
-            URL(fileURLWithPath: "/Applications"),
-        ]
-        var appNames: [String] = []
-        for folder in appFolders {
-            guard let items = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
-            for item in items where item.pathExtension.lowercased() == "app" {
-                appNames.append(item.deletingPathExtension().lastPathComponent)
-            }
-        }
+        GameCatalog.deduplicated(
+            GameCatalog.steamGames(home: home)
+                + GameCatalog.categorizedGameApps(home: home)
+                + GameCatalog.myGamesFolders(home: home)
+                + GameCatalog.supportFoldersWithGameSettings(home: home)
+        )
+    }
 
-        let support = home.appending(path: "Library/Application Support")
-        for name in appNames {
-            let folder = support.appending(path: name)
-            guard FileManager.default.fileExists(atPath: folder.path) else { continue }
-            let files = findSettingsFiles(in: folder)
-            guard !files.isEmpty else { continue }
-            games.append(DiscoveredGame(
-                id: "support-\(folder.path)",
-                title: name,
-                profileID: LibraryScanner.inferredProfileID(for: files),
-                sourceKind: .nativeMac,
-                rootPath: folder.path,
-                configPaths: files.map(\.path),
-                isWritable: true,
-                os28Readiness: .os28ReadyNative
-            ))
-        }
-
-        let myGames = home.appending(path: "Documents/My Games")
-        if let items = try? FileManager.default.contentsOfDirectory(at: myGames, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
-            for item in items {
-                let files = findSettingsFiles(in: item)
-                guard !files.isEmpty else { continue }
-                games.append(DiscoveredGame(
-                    id: "mygames-\(item.path)",
-                    title: item.lastPathComponent,
-                    profileID: LibraryScanner.inferredProfileID(for: files),
-                    sourceKind: .nativeMac,
-                    rootPath: item.path,
-                    configPaths: files.map(\.path),
-                    isWritable: true,
-                    os28Readiness: .os28ReadyNative
-                ))
+    public static func rankedSettingsFiles(for game: DiscoveredGame) -> [LocatedGameSettings] {
+        settingsPaths(for: game)
+            .map { inspect(path: $0, gameTitle: game.title, writableHint: game.isWritable) }
+            .sorted { lhs, rhs in
+                graphicsScore(path: lhs.path, readable: lhs.unavailableReason == nil) > graphicsScore(path: rhs.path, readable: rhs.unavailableReason == nil)
             }
+    }
+
+    public static func preferredSettingsPath(for game: DiscoveredGame) -> String? {
+        rankedSettingsFiles(for: game).first(where: { $0.unavailableReason == nil })?.path
+            ?? rankedSettingsFiles(for: game).first?.path
+    }
+
+    public static func graphicsScore(path: String, readable: Bool) -> Int {
+        let name = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+        var score = readable ? 20 : 0
+        if name.contains("video") || name.contains("graphic") || name.contains("render") || name.contains("gamerprofile") {
+            score += 40
         }
-        return games
+        if name.contains("binding") || name.contains("control") || name.contains("input") {
+            score -= 25
+        }
+        if name == "config.cfg" { score -= 8 }
+        if let document = try? GameSettingsCodec.load(from: URL(fileURLWithPath: path)), document.isReadable {
+            let tokens = ["motionblur", "vsync", "shadow", "texture", "fov", "fps", "msaa", "quality"]
+            score += document.entries.filter { entry in
+                tokens.contains { entry.key.lowercased().contains($0) }
+            }.count
+        }
+        return score
     }
 }

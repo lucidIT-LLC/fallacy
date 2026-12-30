@@ -41,11 +41,12 @@ Mac App Store copies of games that live in `~/Library/Containers` are treated as
 
 Tune Chat uses Apple Intelligence on this Mac. No extra model download is required.
 
-1. Open Tune Chat and pick a game.
-2. Ask for the change you want, such as a 60 FPS cap or motion blur off.
+1. Open Tune Chat and pick a game. If a game is missing, use Add a Game.
+2. Ask for a goal, such as “make this run smoother” or “make it look better,” or name a setting.
 3. Review the proposed changes in plain language.
 4. Approve to write a backup and apply, or dismiss to leave the file alone.
-5. Use Undo or Snapshots to restore the previous file.
+5. Ask a follow-up such as “a bit less.” Switching games starts a fresh chat.
+6. Use Undo or Snapshots to restore the previous file.
 
 Apple Intelligence only proposes keys it recognizes. Fallacy then checks that each key already exists and that the new value has a sane type and range. The rest of the file stays as it is.
 

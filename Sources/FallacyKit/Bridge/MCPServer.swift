@@ -430,12 +430,11 @@ public actor MCPServer {
                 "Refused access to '\(targetURL.path)'. Mac App Store game configs stay read-only."
             )
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
-        let underHome = targetURL.path == home || targetURL.path.hasPrefix(home + "/")
         let covered = bookmarks.covers(targetURL)
-        guard covered || underHome else {
+        let gameLocation = GameSettingsLocator.looksLikeGameLocation(targetURL.path)
+        guard covered || gameLocation else {
             throw FallacyError.sandboxDenied(
-                "Refused access to '\(targetURL.path)'. Fallacy only opens game settings files in library folders or the current user home."
+                "Refused access to '\(targetURL.path)'. Fallacy only opens game settings files in library folders or known game locations."
             )
         }
         if requireRecognizedFile {

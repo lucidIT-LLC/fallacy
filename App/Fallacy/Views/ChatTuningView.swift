@@ -34,7 +34,7 @@ struct ChatTuningView: View {
                     Text("Tune Chat")
                         .font(.title2.weight(.bold))
                         .foregroundStyle(FLColor.textPrimary)
-                    Text("Tell Fallacy what you want. It proposes changes to settings it recognizes, then waits for you to approve.")
+                    Text("Pick a game, say what you want, then approve. Try “make this run smoother” or “make it look better.”")
                         .font(.callout)
                         .foregroundStyle(FLColor.textSecondary)
                 }
@@ -65,11 +65,22 @@ struct ChatTuningView: View {
                 .tracking(0.8)
                 .foregroundStyle(FLColor.textMuted)
 
-            if model.discoveredGames.isEmpty {
-                Text("No games found yet. Scan finishes in the background, or add a library folder.")
-                    .font(.callout)
-                    .foregroundStyle(FLColor.textSecondary)
-            } else {
+            HStack {
+                if model.discoveredGames.isEmpty {
+                    Text("No games found yet. Scan finishes in the background, or add a game.")
+                        .font(.callout)
+                        .foregroundStyle(FLColor.textSecondary)
+                }
+                Spacer()
+                Button("Add a Game\u{2026}") {
+                    model.addMissingChatGame()
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(FLColor.accentText)
+            }
+
+            if !model.discoveredGames.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 7) {
                         ForEach(model.discoveredGames) { game in
@@ -91,12 +102,29 @@ struct ChatTuningView: View {
                 }
             }
 
+            if model.selectedChatSettingsChoices.count > 1 {
+                Picker("Settings file", selection: Binding(
+                    get: { model.selectedChatSettingsPath ?? model.selectedChatSettingsChoices.first?.path ?? "" },
+                    set: { model.selectChatSettingsFile($0) }
+                )) {
+                    ForEach(model.selectedChatSettingsChoices) { file in
+                        Text(URL(fileURLWithPath: file.path).lastPathComponent).tag(file.path)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+            }
+
             if let path = model.selectedChatSettingsPath {
                 Text(path)
                     .font(.caption2.monospaced())
                     .foregroundStyle(FLColor.textMuted)
                     .lineLimit(1)
                     .truncationMode(.middle)
+            } else if model.selectedChatGame != nil {
+                Text("No settings file found yet. You can still pick this game and point Fallacy at the file.")
+                    .font(.callout)
+                    .foregroundStyle(FLColor.textSecondary)
             }
 
             if let reason = model.chatUnavailableReason {
@@ -150,7 +178,7 @@ struct ChatTuningView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     if model.chatMessages.isEmpty {
-                        Text("Try “cap the frame rate at 60” or “turn off motion blur.” Fallacy will only suggest settings it can see in the file.")
+                        Text("Try “make this run smoother,” “make it look better,” or “a bit less.” Fallacy will only suggest settings it can see.")
                             .font(.callout)
                             .foregroundStyle(FLColor.textSecondary)
                             .padding(10)
@@ -184,7 +212,7 @@ struct ChatTuningView: View {
 
     private func promptBar(draft: Binding<String>) -> some View {
         HStack(spacing: 8) {
-            TextField("Ask to change a setting\u{2026}", text: draft)
+            TextField("Make this run smoother\u{2026}", text: draft)
                 .textFieldStyle(.roundedBorder)
                 .disabled(model.isChatThinking || model.chatUnavailableReason != nil)
                 .onSubmit {

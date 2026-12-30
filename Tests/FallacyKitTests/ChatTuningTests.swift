@@ -182,6 +182,10 @@ struct ChatTuningTests {
         )
         #expect(proposal.changes.map(\.key) == ["MaxFPS"])
         #expect(proposal.rawModelChanges.contains("InventedKey=1"))
+        #expect(ChatTuningEngine.sanitizeProposedValue(", 60", current: "60") == "60")
+        #expect(ChatTuningEngine.sanitizeProposedValue(": 60", current: "60") == "60")
+        #expect(ChatTuningEngine.sanitizeProposedValue("true", current: "on") == "on")
+        #expect(ChatTuningEngine.sanitizeProposedValue(");", current: "2") == "")
     }
 
     @Test("Chat tuning stays unavailable when Apple Intelligence is off, without inventing a fallback model")
@@ -216,6 +220,14 @@ struct ChatTuningTests {
 
         #expect(MCPServer.tools.contains(where: { $0.name == "settings_apply" }))
         #expect(!MCPServer.tools.contains(where: { $0.name.contains("shell") }))
+
+        let outside = FileManager.default.temporaryDirectory.appending(path: "fallacy-not-a-game-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let stray = outside.appending(path: "config.ini")
+        try bo3INI.write(to: stray, atomically: true, encoding: .utf8)
+        let strayRead = try await call("settings_read", ["path": stray.path], id: 7)
+        #expect(strayRead.0)
 
         func call(_ name: String, _ arguments: [String: Any], id: Int) async throws -> (Bool, String) {
             let req: [String: Any] = [
@@ -261,5 +273,108 @@ struct ChatTuningTests {
         let rolled = try await call("backup_rollback", ["snapshot_id": payload.snapshotID], id: 6)
         #expect(!rolled.0)
         #expect(try BackupStore.sha256Hex(ofFile: config) == originalHash)
+    }
+
+    @Test("Game catalog skips ordinary apps and keeps a game even when settings are missing")
+    func catalogListsGamesOnlyAndKeepsMissingSettings() throws {
+        let tmp = try makeTempDir("catalog")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let apps = tmp.appending(path: "Applications")
+        try FileManager.default.createDirectory(at: apps, withIntermediateDirectories: true)
+        try writeApp(at: apps.appending(path: "Notes.app"), category: "public.app-category.productivity")
+        try writeApp(at: apps.appending(path: "Beach Game.app"), category: "public.app-category.games")
+
+        let games = GameCatalog.categorizedGameApps(home: tmp)
+        #expect(!games.contains(where: { $0.title == "Notes" }))
+        #expect(games.contains(where: { $0.title == "Beach Game" && $0.configPaths.isEmpty }))
+
+        let steamapps = tmp.appending(path: "Library/Application Support/Steam/steamapps")
+        try FileManager.default.createDirectory(at: steamapps.appending(path: "common/Half-Life 2"), withIntermediateDirectories: true)
+        try """
+        "AppState"
+        {
+        	"appid"		"220"
+        	"name"		"Half-Life 2"
+        	"installdir"		"Half-Life 2"
+        }
+        """.write(to: steamapps.appending(path: "appmanifest_220.acf"), atomically: true, encoding: .utf8)
+        try """
+        "AppState"
+        {
+        	"appid"		"228980"
+        	"name"		"Steamworks Common Redistributables"
+        	"installdir"		"Steamworks Shared"
+        }
+        """.write(to: steamapps.appending(path: "appmanifest_228980.acf"), atomically: true, encoding: .utf8)
+        let steam = GameCatalog.steamGames(home: tmp)
+        #expect(steam.contains(where: { $0.title == "Half-Life 2" }))
+        #expect(!steam.contains(where: { $0.title.contains("Redistributable") }))
+
+        let dupes = GameCatalog.deduplicated([
+            DiscoveredGame(id: "a", title: "Far Cry 6", profileID: nil, sourceKind: .nativeMac, rootPath: "/tmp/a", configPaths: [], isWritable: true),
+            DiscoveredGame(id: "b", title: "Far Cry 6", profileID: nil, sourceKind: .nativeMac, rootPath: "/tmp/b", configPaths: ["/tmp/b/gamerprofile.xml"], isWritable: true),
+        ])
+        #expect(dupes.count == 1)
+        #expect(dupes[0].configPaths.contains("/tmp/b/gamerprofile.xml"))
+        #expect(GameCatalog.titleFromSettingsPath("/tmp/steamapps/common/Half-Life 2/hl1/videoconfig_mac.cfg") == "Half-Life 2")
+        #expect(GameCatalog.shouldSkipSettingsPath("/tmp/Steam/Steam.AppBundle/Steam/Contents/MacOS/steamapps/content/app_220/depot_221/hl2/cfg/config_default.cfg"))
+    }
+
+    @Test("Graphics settings files rank ahead of bindings, and relevant nested keys stay in the prompt")
+    func prefersGraphicsFilesAndRelevantKeys() throws {
+        let tmp = try makeTempDir("rank")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let video = tmp.appending(path: "videoconfig_mac.cfg")
+        let bindings = tmp.appending(path: "bindings_0.cfg")
+        try """
+        "videoconfig"
+        {
+        	"MotionBlur"		"1"
+        	"mat_vsync"		"1"
+        }
+        """.write(to: video, atomically: true, encoding: .utf8)
+        try "bind \"w\" \"+forward\"\n".write(to: bindings, atomically: true, encoding: .utf8)
+        #expect(GameSettingsLocator.graphicsScore(path: video.path, readable: true) > GameSettingsLocator.graphicsScore(path: bindings.path, readable: true))
+
+        let xmlURL = tmp.appending(path: "gamerprofile.xml")
+        try """
+        <?xml version="1.0"?>
+        <GamerProfile>
+          <RenderProfile MotionBlur="1" FOV="100" MasterVolume="80" />
+        </GamerProfile>
+        """.write(to: xmlURL, atomically: true, encoding: .utf8)
+        let document = try GameSettingsCodec.load(from: xmlURL)
+        let selected = ChatTuningEngine.relevantEntries(document: document, request: "make it look better")
+        #expect(selected.contains(where: { $0.key == "RenderProfile.MotionBlur" }))
+        #expect(selected.contains(where: { $0.key == "MotionBlur" }))
+        let prompt = ChatTuningEngine.buildPrompt(
+            request: "make this run smoother",
+            document: document,
+            snapshot: HardwareProbe.capture(includeBookmarkedOS28Audit: false),
+            profile: nil,
+            conversation: [ChatTuningTurn(request: "make it look better", summary: "Raised quality.", changes: ["MotionBlur Auto->On"])]
+        )
+        #expect(prompt.contains("make this run smoother"))
+        #expect(prompt.contains("RECENT CONVERSATION FOR THIS GAME"))
+        #expect(prompt.contains("MotionBlur"))
+        #expect(ChatTuningEngine.instructions.contains("make this run smoother"))
+    }
+
+    private func writeApp(at url: URL, category: String) throws {
+        let contents = url.appending(path: "Contents")
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>CFBundleName</key>
+          <string>\(url.deletingPathExtension().lastPathComponent)</string>
+          <key>LSApplicationCategoryType</key>
+          <string>\(category)</string>
+        </dict>
+        </plist>
+        """
+        try plist.write(to: contents.appending(path: "Info.plist"), atomically: true, encoding: .utf8)
     }
 }

@@ -649,6 +649,9 @@ final class AppModel {
     var chatNeedsSettingsFile: Bool = false
     var chatUnavailableReason: String?
     var userPointedChatSettingsPath: String?
+    var chatConversationByGameID: [String: [ChatTuningTurn]] = [:]
+    var chatMessagesByGameID: [String: [WasTriageMessage]] = [:]
+    var selectedChatSettingsChoices: [LocatedGameSettings] = []
 
     var selectedChatGame: DiscoveredGame? {
         if let selectedChatGameID {
@@ -673,29 +676,73 @@ final class AppModel {
                 locatedChatSettings.append(inspected)
             }
             selectedChatSettingsPath = pointed
+            selectedChatSettingsChoices = game.map { GameSettingsLocator.rankedSettingsFiles(for: $0) } ?? [inspected]
+            if !selectedChatSettingsChoices.contains(where: { $0.path == pointed }) {
+                selectedChatSettingsChoices.append(inspected)
+            }
             chatUnavailableReason = inspected.unavailableReason
             chatNeedsSettingsFile = false
             pendingChatProposal = nil
             return
         }
-        let matches = locatedChatSettings.filter { located in
-            guard let game else { return true }
-            return located.gameTitle == game.title || game.configPaths.contains(located.path) || located.path.hasPrefix(game.rootPath)
+        let matches: [LocatedGameSettings]
+        if let game {
+            matches = GameSettingsLocator.rankedSettingsFiles(for: game)
+        } else {
+            matches = locatedChatSettings
         }
+        selectedChatSettingsChoices = matches
         if selectedChatSettingsPath == nil || !(matches.contains(where: { $0.path == selectedChatSettingsPath })) {
-            selectedChatSettingsPath = matches.first(where: { $0.unavailableReason == nil })?.path ?? matches.first?.path
+            selectedChatSettingsPath = game.flatMap { GameSettingsLocator.preferredSettingsPath(for: $0) }
+                ?? matches.first(where: { $0.unavailableReason == nil })?.path
+                ?? matches.first?.path
         }
-        let chosen = locatedChatSettings.first(where: { $0.path == selectedChatSettingsPath })
+        let chosen = matches.first(where: { $0.path == selectedChatSettingsPath })
+            ?? locatedChatSettings.first(where: { $0.path == selectedChatSettingsPath })
         chatUnavailableReason = chosen?.unavailableReason
         chatNeedsSettingsFile = matches.isEmpty
         pendingChatProposal = nil
     }
 
     func selectChatGame(_ id: String) {
+        if let current = selectedChatGameID {
+            chatMessagesByGameID[current] = chatMessages
+        }
         selectedChatGameID = id
         selectedChatSettingsPath = nil
         userPointedChatSettingsPath = nil
+        pendingChatProposal = nil
+        chatMessages = chatMessagesByGameID[id] ?? []
         refreshChatSettings()
+    }
+
+    func selectChatSettingsFile(_ path: String) {
+        selectedChatSettingsPath = path
+        pendingChatProposal = nil
+        refreshChatSettings()
+        selectedChatSettingsPath = path
+    }
+
+    func addMissingChatGame() {
+        let panel = NSOpenPanel()
+        panel.title = "Add a Game"
+        panel.message = "Pick the game app or the folder that holds its settings."
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let folder = url.pathExtension.lowercased() == "app" ? url : (url.hasDirectoryPath ? url : url.deletingLastPathComponent())
+            try bookmarks.add(folder)
+            refreshBookmarkedAudits()
+            let title = url.pathExtension.lowercased() == "app" ? url.deletingPathExtension().lastPathComponent : folder.lastPathComponent
+            if let added = discoveredGames.first(where: { GameCatalog.normalizedTitle($0.title) == GameCatalog.normalizedTitle(title) }) {
+                selectChatGame(added.id)
+            }
+            log(source: "CHAT", message: "Added \(title).", tone: .ready)
+        } catch {
+            log(source: "CHAT", message: "Could not add that game: \(error.localizedDescription)", tone: .blocked)
+        }
     }
 
     func pointAtChatSettingsFile() {
@@ -744,13 +791,27 @@ final class AppModel {
                 return
             }
             let profile = selectedChatGame?.profileID.flatMap { id in profiles.first(where: { $0.id == id }) }
+            let gameID = selectedChatGame?.id ?? "settings"
+            let others = selectedChatSettingsChoices
+                .filter { $0.path != path && $0.unavailableReason == nil }
+                .prefix(3)
+                .compactMap { try? GameSettingsCodec.load(from: URL(fileURLWithPath: $0.path)) }
             let proposal = try await chatTuningEngine.propose(
                 request: q,
                 document: document,
                 snapshot: snapshot,
-                profile: profile
+                profile: profile,
+                conversation: chatConversationByGameID[gameID] ?? [],
+                otherDocuments: others
             )
             pendingChatProposal = proposal
+            var turns = chatConversationByGameID[gameID] ?? []
+            turns.append(ChatTuningTurn(
+                request: q,
+                summary: proposal.summary,
+                changes: proposal.changes.map { "\($0.key) \($0.fromValue)->\($0.toValue)" }
+            ))
+            chatConversationByGameID[gameID] = Array(turns.suffix(4))
             var reply = proposal.summary
             if proposal.changes.isEmpty {
                 reply += " No recognized settings would change."
