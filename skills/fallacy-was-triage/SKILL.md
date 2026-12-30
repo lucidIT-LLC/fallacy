@@ -1,6 +1,6 @@
 ---
 name: fallacy-was-triage
-description: Drive Fallacy's 8 local --mcp tools for evidence-first Apple Silicon game tuning, OS28 Zero-Rosetta auditing, and SHA-256 rollback safety.
+description: Drive Fallacy's local --mcp tools for evidence-first Apple Silicon game tuning, OS28 Zero-Rosetta auditing, and SHA-256 rollback safety.
 ---
 
 # Was Game-Tuning Skill (`fallacy-was-triage`)
@@ -20,7 +20,7 @@ Use this skill when tuning ported Windows games (CrossOver / GPTK / D3DMetal / H
    - Every `profile_apply` runs `ProcessGuard`, writes a SHA-256 `BackupStore` snapshot, and returns a `snapshotID`.
 4. **Do not attempt bundle surgery from this app.** If a problem needs `.app` relinking, dyld inserts, or Wine runtime migration, export the HOSS packet and say that work is outside Fallacy.app.
 
-## Tool Playbook (8 Typed Tools)
+## Tool Playbook
 
 1. `hardware_snapshot`
 2. `library_scan`
@@ -30,3 +30,9 @@ Use this skill when tuning ported Windows games (CrossOver / GPTK / D3DMetal / H
 6. `profile_apply`
 7. `backup_list`
 8. `backup_rollback`
+9. `settings_locate`
+10. `settings_read`
+11. `settings_preview`
+12. `settings_apply`
+
+Use the settings tools for installed games outside the five curated profiles. Stay inside recognized game settings files. Preview first, then apply only after the player wants the change.

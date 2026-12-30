@@ -30,7 +30,7 @@ struct NavigationRailView: View {
                 model.selection = .hud
             }
 
-            // 7 Primary Symbol-Only HUD Destinations (⌘1–⌘7)
+            // Primary Symbol-Only HUD Destinations (⌘1–⌘8)
             ForEach(HUDDestination.allCases) { dest in
                 railButton(for: dest)
             }

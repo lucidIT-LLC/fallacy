@@ -64,10 +64,42 @@ public enum LibraryScanner {
         for path in roots.libraryRootPaths {
             let rootURL = URL(fileURLWithPath: path)
             for game in scan(rootURL: rootURL) where seenIDs.insert(game.id).inserted {
-                found.append(game)
+                found.append(enrich(game))
+            }
+        }
+        if roots.includeDefaultRoots {
+            for game in GameSettingsLocator.scanInstalledGameFolders() where seenIDs.insert(game.id).inserted {
+                found.append(enrich(game))
             }
         }
         return found.sorted { $0.title < $1.title }
+    }
+
+    public static func inferredProfileID(for files: [URL]) -> String? {
+        inferProfile(from: files, fallbackName: files.first?.deletingLastPathComponent().lastPathComponent ?? "").profileID
+    }
+
+    private static func enrich(_ game: DiscoveredGame) -> DiscoveredGame {
+        var paths = game.configPaths
+        let extra = GameSettingsLocator.findSettingsFiles(in: URL(fileURLWithPath: game.rootPath)).map(\.path)
+        for path in extra where !paths.contains(path) {
+            paths.append(path)
+        }
+        guard paths != game.configPaths else { return game }
+        return DiscoveredGame(
+            id: game.id,
+            title: game.title,
+            profileID: game.profileID ?? inferredProfileID(for: paths.map { URL(fileURLWithPath: $0) }),
+            sourceKind: game.sourceKind,
+            rootPath: game.rootPath,
+            configPaths: paths,
+            registryPath: game.registryPath,
+            bottleConfPath: game.bottleConfPath,
+            isWritable: game.isWritable,
+            readOnlyReason: game.readOnlyReason,
+            isHadronInprocSync: game.isHadronInprocSync,
+            os28Readiness: game.os28Readiness
+        )
     }
 
     public static func scanBookmarks(_ bookmarks: LibraryRootStore) -> [DiscoveredGame] {
@@ -145,21 +177,27 @@ public enum LibraryScanner {
             }
         }
 
-        // 2. Scan for native Mac game config signatures (BG3, Cyberpunk 2077, No Man's Sky)
+        // 2. Scan for native Mac game config signatures, including readable settings outside the five curated profiles.
         let nativeConfigs = findKnownConfigs(in: resolvedRoot)
+        var groupedNative: [String: [URL]] = [:]
         for cfg in nativeConfigs {
-            // Skip configs already claimed by a Wine prefix/bottle
             if consumedRoots.contains(where: { cfg.path.hasPrefix($0 + "/") }) { continue }
             let inferred = inferProfile(from: [cfg], fallbackName: cfg.deletingLastPathComponent().lastPathComponent)
-            let isMAS = isMASContainerPath(cfg.path)
-            let gameRoot = cfg.deletingLastPathComponent().path
+            let groupKey = inferred.profileID ?? cfg.deletingLastPathComponent().path
+            groupedNative[groupKey, default: []].append(cfg)
+        }
+        for (_, configs) in groupedNative {
+            guard let first = configs.first else { continue }
+            let inferred = inferProfile(from: configs, fallbackName: first.deletingLastPathComponent().lastPathComponent)
+            let isMAS = configs.contains { isMASContainerPath($0.path) }
+            let gameRoot = first.deletingLastPathComponent().path
             results.append(DiscoveredGame(
-                id: "native-\(cfg.path)",
+                id: "native-\(inferred.profileID ?? gameRoot)",
                 title: inferred.title,
                 profileID: inferred.profileID,
                 sourceKind: isMAS ? .masContainer : .nativeMac,
                 rootPath: gameRoot,
-                configPaths: [cfg.path],
+                configPaths: configs.map(\.path).sorted(),
                 isWritable: !isMAS,
                 readOnlyReason: isMAS ? "Mac App Store container — read-only hardware-advised." : nil,
                 os28Readiness: .os28ReadyNative
@@ -190,14 +228,7 @@ public enum LibraryScanner {
         return dirs
     }
 
-    private static let knownConfigFilenames: Set<String> = [
-        "system.xml",
-        "attributes.xml",
-        "user.cfg",
-        "graphicsettings.lsx",
-        "usersettings.json",
-        "tkgraphicssettings.mxml",
-    ]
+    private static let knownConfigFilenames: Set<String> = GameSettingsLocator.recognizedFilenames
 
     /// Config files live a handful of folders below a library root. Do not walk whole `.app` trees.
     public static let maxConfigSearchDepth = 12
@@ -216,7 +247,7 @@ public enum LibraryScanner {
                 continue
             }
             let name = fileURL.lastPathComponent.lowercased()
-            guard knownConfigFilenames.contains(name) else { continue }
+            guard knownConfigFilenames.contains(name) || GameSettingsLocator.isRecognizedSettingsFile(fileURL) else { continue }
             // Avoid grabbing unrelated system.xml files outside Rockstar/RDR2 or test fixtures
             if name == "system.xml" {
                 let pathLower = fileURL.path.lowercased()
@@ -244,7 +275,7 @@ public enum LibraryScanner {
                 return ("bg3-mac", "Baldur's Gate 3 (Mac)")
             }
             if name == "usersettings.json" && (full.contains("cyberpunk") || full.contains("cd projekt")) {
-                return ("cp2077-mac", "Cyberpunk 2077 (Mac)")
+                return ("cyberpunk-mac", "Cyberpunk 2077 (Mac)")
             }
             if name == "tkgraphicssettings.mxml" {
                 return ("nms-mac", "No Man's Sky (Mac)")

@@ -29,7 +29,7 @@ struct M4MCPWasAndHossTests {
         return (isError, text)
     }
 
-    @Test("All 8 MCP tools execute cleanly end-to-end inside temp fixtures with zero raw shell tools")
+    @Test("Curated MCP tools execute cleanly end-to-end inside temp fixtures with zero raw shell tools")
     func allEightMCPToolsEndToEnd() async throws {
         let tmp = try makeTempDir("mcp")
         defer { try? FileManager.default.removeItem(at: tmp) }
@@ -72,8 +72,8 @@ struct M4MCPWasAndHossTests {
         try bookmarks.add(tmp)
         let server = MCPServer(version: "0.1.0-m4", bookmarks: bookmarks, backupStore: backups)
 
-        // Ensure strictly 8 tools & zero shell/exec tool names
-        #expect(MCPServer.tools.count == 8)
+        // Curated tools remain, plus any-game settings tools. Still zero shell/exec.
+        #expect(MCPServer.tools.count == 12)
         for tool in MCPServer.tools {
             #expect(!tool.name.contains("shell"))
             #expect(!tool.name.contains("exec"))

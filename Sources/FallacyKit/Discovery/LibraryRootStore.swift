@@ -34,6 +34,8 @@ public struct LibraryRootStore: Sendable {
             home.appending(path: "Documents/Larian Studios"),
             home.appending(path: "Library/Application Support/CD Projekt Red"),
             home.appending(path: "Library/Application Support/HelloGames"),
+            home.appending(path: "Documents/My Games"),
+            home.appending(path: "Library/Application Support/Steam/steamapps/common"),
             home.appending(path: "Applications"),
             URL(fileURLWithPath: "/Applications"),
         ]

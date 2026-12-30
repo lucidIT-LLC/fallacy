@@ -508,7 +508,7 @@ struct WasConsoleDrawerView: View {
                     .foregroundStyle(FLColor.accentText)
                 Text("\u{00B7}")
                     .foregroundStyle(FLColor.textMuted)
-                Text("MCP: 8 Tools Ready (--mcp)")
+                Text("MCP: \(MCPServer.tools.count) Tools Ready (--mcp)")
                     .font(.caption2.monospaced())
                     .foregroundStyle(FLColor.statusReady)
 
