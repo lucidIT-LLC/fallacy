@@ -190,6 +190,183 @@ struct ChatTuningTests {
         #expect(ChatTuningEngine.sanitizeProposedValue(");", current: "2") == "")
     }
 
+    @Test("Goal requests reject changes that contradict the setting scale")
+    func goalDirectionRejectsWrongWayChanges() throws {
+        let tmp = try makeTempDir("direction")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let config = tmp.appending(path: "config.ini")
+        try """
+        //LOD's to drop on models, lower numbers are higher quality
+        MeshQuality = "0" // 0 to 2
+
+        //Number of mips to drop on streamed textures, lower numbers are higher quality
+        TextureQuality = "0" // 0 to 3
+
+        //Frame rate cap (0 for none)
+        MaxFPS = "73" // 0 to 1000
+        """.write(to: config, atomically: true, encoding: .utf8)
+        let document = try GameSettingsCodec.load(from: config)
+
+        let lookBetter = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Raise texture quality.",
+                changes: [
+                    ChatTuningModelChange(key: "TextureQuality", value: "1", reason: "looks"),
+                    ChatTuningModelChange(key: "MeshQuality", value: "1", reason: "looks"),
+                ]
+            ),
+            document: document,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "make it look better"
+        )
+        #expect(lookBetter.changes.isEmpty)
+        #expect(lookBetter.rejected.contains(where: { $0.code == "GOAL_DIRECTION" }))
+        #expect(lookBetter.summary.contains("Nothing useful can change"))
+
+        let smoother = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Cap the frame rate.",
+                changes: [ChatTuningModelChange(key: "MaxFPS", value: "60", reason: "cap")]
+            ),
+            document: document,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "make this run smoother"
+        )
+        #expect(smoother.changes.map(\.key) == ["MaxFPS"])
+
+        let shadowsOff = tmp.appending(path: "shadows.ini")
+        try """
+        DisableDynamicLightShadows = "0" // 0 or 1
+        """.write(to: shadowsOff, atomically: true, encoding: .utf8)
+        let shadowDocument = try GameSettingsCodec.load(from: shadowsOff)
+        let shadowProposal = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Turn dynamic shadows off.",
+                changes: [ChatTuningModelChange(key: "DisableDynamicLightShadows", value: "1", reason: "faster")]
+            ),
+            document: shadowDocument,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "make this run smoother"
+        )
+        #expect(shadowProposal.changes.map(\.toValue) == ["1"])
+
+        let followUp = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Raise textures again.",
+                changes: [ChatTuningModelChange(key: "TextureQuality", value: "1", reason: "again")]
+            ),
+            document: document,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "a bit less",
+            conversation: [ChatTuningTurn(request: "make it look better", summary: "Raised textures.", changes: ["TextureQuality 0->1"])]
+        )
+        #expect(followUp.changes.isEmpty)
+        #expect(followUp.rejected.contains(where: { $0.code == "FOLLOW_UP_DIRECTION" || $0.code == "GOAL_DIRECTION" }))
+
+        let noPrevious = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Raise textures.",
+                changes: [ChatTuningModelChange(key: "TextureQuality", value: "1", reason: "again")]
+            ),
+            document: document,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "a bit less",
+            conversation: [ChatTuningTurn(request: "make it look better", summary: "Nothing useful can change.", changes: [])]
+        )
+        #expect(noPrevious.changes.isEmpty)
+        #expect(noPrevious.summary.contains("no previous change"))
+    }
+
+    @Test("Smoother requests reject heavier Half-Life quality settings")
+    func smootherRejectsHeavierHalfLifeSettings() throws {
+        let tmp = try makeTempDir("hl2dir")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let url = tmp.appending(path: "videoconfig_mac.cfg")
+        try """
+        "videoconfig"
+        {
+          "ScreenMSAA" "2"
+          "ShadowDepthTexture" "1"
+          "mat_hdr_level" "2"
+          "mat_forceaniso" "4"
+        }
+        """.write(to: url, atomically: true, encoding: .utf8)
+        let document = try GameSettingsCodec.load(from: url)
+        let proposal = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Raise quality.",
+                changes: [
+                    ChatTuningModelChange(key: "ScreenMSAA", value: "3", reason: "aa"),
+                    ChatTuningModelChange(key: "ShadowDepthTexture", value: "2", reason: "shadow"),
+                    ChatTuningModelChange(key: "mat_hdr_level", value: "3", reason: "hdr"),
+                    ChatTuningModelChange(key: "mat_forceaniso", value: "3", reason: "aniso"),
+                ]
+            ),
+            document: document,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "make this run smoother"
+        )
+        #expect(!proposal.changes.contains(where: { ["ScreenMSAA", "ShadowDepthTexture", "mat_hdr_level"].contains($0.key) }))
+        #expect(proposal.changes.contains(where: { $0.key == "mat_forceaniso" && $0.toValue == "3" }))
+    }
+
+    @Test("Already-current goal values are reported as no useful change")
+    func alreadyCurrentGoalSaysSo() throws {
+        let tmp = try makeTempDir("current")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let url = tmp.appending(path: "gamerprofile.xml")
+        try """
+        <?xml version="1.0"?>
+        <GamerProfile>
+          <RenderProfile VSyncPreset="on" DynamicResolutionFrameRateLimit="60" Quality="ultrahigh" />
+        </GamerProfile>
+        """.write(to: url, atomically: true, encoding: .utf8)
+        let document = try GameSettingsCodec.load(from: url)
+        let proposal = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Cap the frame rate and turn vsync on.",
+                changes: [
+                    ChatTuningModelChange(key: "RenderProfile.DynamicResolutionFrameRateLimit", value: "60", reason: "cap"),
+                    ChatTuningModelChange(key: "RenderProfile.VSyncPreset", value: "true", reason: "sync"),
+                ]
+            ),
+            document: document,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "make this run smoother"
+        )
+        #expect(proposal.changes.isEmpty)
+        #expect(proposal.summary.contains("already at that end"))
+        #expect(!proposal.summary.contains("Cap the frame rate"))
+
+        let emptyQuality = tmp.appending(path: "empty-quality.xml")
+        try """
+        <?xml version="1.0"?>
+        <GamerProfile>
+          <quality ResolutionQuality="" TextureQuality="ultrahigh" />
+        </GamerProfile>
+        """.write(to: emptyQuality, atomically: true, encoding: .utf8)
+        let emptyDocument = try GameSettingsCodec.load(from: emptyQuality)
+        let emptyProposal = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Raise resolution quality.",
+                changes: [ChatTuningModelChange(key: "quality.ResolutionQuality", value: "high", reason: "looks")]
+            ),
+            document: emptyDocument,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "make it look better"
+        )
+        #expect(emptyProposal.changes.isEmpty)
+        #expect(emptyProposal.rejected.contains(where: { $0.code == "EMPTY_CURRENT" }))
+    }
+
     @Test("Chat tuning stays unavailable when Apple Intelligence is off, without inventing a fallback model")
     func chatUnavailableWithoutAppleIntelligence() async throws {
         if WasOnDeviceModel.isAvailable { return }

@@ -123,7 +123,9 @@ public struct ChatTuningEngine: Sendable {
             model: response.content,
             document: document,
             profile: profile,
-            unifiedMemoryGB: snapshot.silicon.unifiedMemoryGB
+            unifiedMemoryGB: snapshot.silicon.unifiedMemoryGB,
+            request: request,
+            conversation: conversation
         )
     }
 
@@ -131,24 +133,36 @@ public struct ChatTuningEngine: Sendable {
         model: ChatTuningModelProposal,
         document: GameSettingsDocument,
         profile: GameTuningProfile?,
-        unifiedMemoryGB: Int
+        unifiedMemoryGB: Int,
+        request: String = "",
+        conversation: [ChatTuningTurn] = []
     ) -> ChatTuningProposal {
         var updates: [String: String] = [:]
         var raw: [String] = []
+        var directionRejected: [ProfileValidationIssue] = []
         let recognized = Set(document.entries.map(\.key))
+        let byKey = Dictionary(document.entries.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
         for change in model.changes {
             let key = change.key.trimmingCharacters(in: .whitespacesAndNewlines)
             let value = change.value.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !key.isEmpty, !value.isEmpty else { continue }
             raw.append("\(key)=\(value)")
             if recognized.contains(key) || recognized.contains(where: { $0.hasSuffix(".\(key)") || $0.hasSuffix("|\(key)") }) {
-                let current = document.valuesByKey[key]
-                    ?? document.entries.first(where: { $0.key.hasSuffix(".\(key)") || $0.key.hasSuffix("|\(key)") })?.value
-                    ?? ""
+                let entry = byKey[key]
+                    ?? document.entries.first(where: { $0.key.hasSuffix(".\(key)") || $0.key.hasSuffix("|\(key)") })
+                let current = entry?.value ?? ""
                 let cleaned = sanitizeProposedValue(value, current: current)
-                if !cleaned.isEmpty {
-                    updates[key] = cleaned
+                if cleaned.isEmpty { continue }
+                if let entry, let issue = ChatTuningDirection.rejection(
+                    entry: entry,
+                    proposed: cleaned,
+                    request: request,
+                    conversation: conversation
+                ) {
+                    directionRejected.append(issue)
+                    continue
                 }
+                updates[key] = cleaned
             }
         }
         let report = GameSettingsValidator.validate(
@@ -157,11 +171,21 @@ public struct ChatTuningEngine: Sendable {
             profile: profile,
             unifiedMemoryGB: unifiedMemoryGB
         )
-        let summary = model.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rejected = directionRejected + report.rejected
+        let modelSummary = model.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary = ChatTuningDirection.plainSummary(
+            modelSummary: modelSummary.isEmpty ? "Proposed settings changes." : modelSummary,
+            request: request,
+            conversation: conversation,
+            document: document,
+            rawChanges: raw,
+            accepted: report.accepted,
+            rejected: rejected
+        )
         return ChatTuningProposal(
-            summary: summary.isEmpty ? "Proposed settings changes." : summary,
+            summary: summary,
             changes: report.accepted,
-            rejected: report.rejected,
+            rejected: rejected,
             warnings: report.warnings,
             rawModelChanges: raw
         )
@@ -199,7 +223,8 @@ public struct ChatTuningEngine: Sendable {
             }
         }
         lines.append("RECOGNIZED SETTINGS:")
-        let selected = relevantEntries(document: document, request: request, conversation: conversation, limit: 60)
+        let limit = document.entries.count > 200 ? 36 : 60
+        let selected = relevantEntries(document: document, request: request, conversation: conversation, limit: limit)
         for entry in selected {
             let hint = entry.commentHint.map { " // \($0)" } ?? ""
             lines.append("- \(entry.key) = \(entry.value) [\(entry.kind.rawValue)]\(hint)")

@@ -66,6 +66,15 @@ public enum GameSettingsValidator {
             if proposed == current.value {
                 continue
             }
+            if current.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                rejected.append(ProfileValidationIssue(
+                    severity: .error,
+                    code: "EMPTY_CURRENT",
+                    knobID: current.key,
+                    message: "\(current.key) has no current value. Fallacy leaves it alone."
+                ))
+                continue
+            }
             if let issue = typeIssue(key: current.key, current: current, proposed: proposed) {
                 rejected.append(issue)
                 continue

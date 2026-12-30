@@ -113,6 +113,13 @@ public enum HardwareProbe {
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
         if displayCount > 0 {
             CGGetActiveDisplayList(displayCount, &ids, &displayCount)
+        } else {
+            // A sleeping display drops out of the active list but stays online.
+            CGGetOnlineDisplayList(0, nil, &displayCount)
+            ids = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+            if displayCount > 0 {
+                CGGetOnlineDisplayList(displayCount, &ids, &displayCount)
+            }
         }
 
         let iokitEDIDs = readIOKitDisplayAttributes()
