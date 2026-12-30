@@ -312,8 +312,117 @@ struct ChatTuningTests {
             unifiedMemoryGB: 64,
             request: "make this run smoother"
         )
-        #expect(!proposal.changes.contains(where: { ["ScreenMSAA", "ShadowDepthTexture", "mat_hdr_level"].contains($0.key) }))
+        #expect(!proposal.changes.contains(where: { ["ScreenMSAA", "ShadowDepthTexture", "mat_hdr_level"].contains($0.key) && Int($0.toValue) ?? 0 > Int($0.fromValue) ?? 0 }))
         #expect(proposal.changes.contains(where: { $0.key == "mat_forceaniso" && $0.toValue == "3" }))
+    }
+
+    @Test("A wrong-direction smoother proposal still offers a cheaper Half-Life change")
+    func smootherRecoversWhenModelRaisesHalfLifeQuality() throws {
+        let tmp = try makeTempDir("hl2recover")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let url = tmp.appending(path: "videoconfig_mac.cfg")
+        try """
+        "videoconfig"
+        {
+          "ScreenMSAA" "2"
+          "ShadowDepthTexture" "1"
+          "mat_hdr_level" "2"
+          "r_waterforceexpensive" "1"
+          "r_waterforcereflectentities" "1"
+        }
+        """.write(to: url, atomically: true, encoding: .utf8)
+        let document = try GameSettingsCodec.load(from: url)
+        let proposal = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Raise anti-aliasing.",
+                changes: [ChatTuningModelChange(key: "ScreenMSAA", value: "3", reason: "aa")]
+            ),
+            document: document,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "make this run smoother"
+        )
+        #expect(!proposal.changes.isEmpty)
+        #expect(proposal.changes.allSatisfy { change in
+            guard let from = Int(change.fromValue), let to = Int(change.toValue) else { return false }
+            return to < from
+        })
+        #expect(!proposal.changes.contains(where: { $0.key == "ScreenMSAA" && $0.toValue == "3" }))
+        #expect(!proposal.summary.contains("Nothing useful can change"))
+        #expect(proposal.summary.contains("wrong way") || proposal.summary.contains("matches the request"))
+    }
+
+    @Test("A bit less eases an accepted Black Ops III smoother change")
+    func followUpLessEasesAcceptedSmootherChange() throws {
+        let tmp = try makeTempDir("bo3less")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let config = tmp.appending(path: "config.ini")
+        try """
+        //Number of mips to drop on streamed textures, lower numbers are higher quality
+        TextureQuality = "0" // 0 to 3
+
+        //LOD's to drop on models, lower numbers are higher quality
+        MeshQuality = "0" // 0 to 2
+        """.write(to: config, atomically: true, encoding: .utf8)
+        let document = try GameSettingsCodec.load(from: config)
+        let smoother = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Drop texture mips.",
+                changes: [
+                    ChatTuningModelChange(key: "TextureQuality", value: "2", reason: "faster"),
+                    ChatTuningModelChange(key: "MeshQuality", value: "2", reason: "faster"),
+                ]
+            ),
+            document: document,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "make this run smoother"
+        )
+        #expect(smoother.changes.contains(where: { $0.key == "TextureQuality" && $0.toValue == "2" }))
+
+        let oneStep = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Drop one mip.",
+                changes: [ChatTuningModelChange(key: "TextureQuality", value: "1", reason: "faster")]
+            ),
+            document: document,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "make this run smoother"
+        )
+        #expect(oneStep.changes.contains(where: { $0.key == "TextureQuality" && $0.toValue == "2" }))
+
+        let lookBetter = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Raise textures.",
+                changes: [ChatTuningModelChange(key: "TextureQuality", value: "1", reason: "looks")]
+            ),
+            document: document,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "make it look better"
+        )
+        #expect(!lookBetter.changes.contains(where: { $0.key == "TextureQuality" && (Int($0.toValue) ?? 0) > 0 }))
+
+        let followUp = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Raise textures again.",
+                changes: [ChatTuningModelChange(key: "TextureQuality", value: "2", reason: "again")]
+            ),
+            document: document,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "a bit less",
+            conversation: [ChatTuningTurn(
+                request: "make this run smoother",
+                summary: smoother.summary,
+                changes: smoother.changes.map { "\($0.key) \($0.fromValue)->\($0.toValue)" }
+            )]
+        )
+        #expect(followUp.changes.contains(where: { $0.key == "TextureQuality" && $0.toValue == "1" }))
+        #expect(!followUp.changes.contains(where: { $0.key == "TextureQuality" && $0.toValue == "2" }))
+        #expect(!followUp.summary.contains("no previous change"))
+        #expect(!followUp.summary.contains("Nothing useful can change"))
     }
 
     @Test("Already-current goal values are reported as no useful change")
@@ -341,9 +450,36 @@ struct ChatTuningTests {
             unifiedMemoryGB: 64,
             request: "make this run smoother"
         )
-        #expect(proposal.changes.isEmpty)
-        #expect(proposal.summary.contains("already at that end"))
+        #expect(!proposal.changes.contains(where: { $0.key.contains("DynamicResolutionFrameRateLimit") || $0.key.contains("VSyncPreset") }))
+        #expect(proposal.changes.allSatisfy { $0.fromValue != $0.toValue })
+        if proposal.changes.isEmpty {
+            #expect(proposal.summary.contains("already at that end"))
+        }
         #expect(!proposal.summary.contains("Cap the frame rate"))
+
+        let alreadyCheap = tmp.appending(path: "already-cheap.xml")
+        try """
+        <?xml version="1.0"?>
+        <GamerProfile>
+          <RenderProfile VSyncPreset="on" DynamicResolutionFrameRateLimit="60" Quality="low" MotionBlur="0" />
+        </GamerProfile>
+        """.write(to: alreadyCheap, atomically: true, encoding: .utf8)
+        let cheapDocument = try GameSettingsCodec.load(from: alreadyCheap)
+        let cheapProposal = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Cap the frame rate and turn vsync on.",
+                changes: [
+                    ChatTuningModelChange(key: "RenderProfile.DynamicResolutionFrameRateLimit", value: "60", reason: "cap"),
+                    ChatTuningModelChange(key: "RenderProfile.VSyncPreset", value: "true", reason: "sync"),
+                ]
+            ),
+            document: cheapDocument,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "make this run smoother"
+        )
+        #expect(cheapProposal.changes.isEmpty)
+        #expect(cheapProposal.summary.contains("already at that end"))
 
         let emptyQuality = tmp.appending(path: "empty-quality.xml")
         try """
@@ -363,7 +499,7 @@ struct ChatTuningTests {
             unifiedMemoryGB: 64,
             request: "make it look better"
         )
-        #expect(emptyProposal.changes.isEmpty)
+        #expect(!emptyProposal.changes.contains(where: { $0.key.contains("ResolutionQuality") }))
         #expect(emptyProposal.rejected.contains(where: { $0.code == "EMPTY_CURRENT" }))
     }
 

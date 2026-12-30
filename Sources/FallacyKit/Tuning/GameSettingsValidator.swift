@@ -63,7 +63,7 @@ public enum GameSettingsValidator {
                 ))
                 continue
             }
-            if proposed == current.value {
+            if proposed == current.value || proposed.caseInsensitiveCompare(current.value) == .orderedSame {
                 continue
             }
             if current.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

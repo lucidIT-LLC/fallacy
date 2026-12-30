@@ -119,7 +119,7 @@ public struct ChatTuningEngine: Sendable {
         )
         let session = LanguageModelSession(instructions: Self.instructions)
         let response = try await session.respond(to: prompt, generating: ChatTuningModelProposal.self)
-        return Self.validatedProposal(
+        var proposal = Self.validatedProposal(
             model: response.content,
             document: document,
             profile: profile,
@@ -127,6 +127,22 @@ public struct ChatTuningEngine: Sendable {
             request: request,
             conversation: conversation
         )
+        let goal = ChatTuningDirection.goal(for: request, conversation: conversation)
+        if proposal.changes.isEmpty,
+           goal != .unspecified,
+           proposal.rejected.contains(where: { $0.code == "GOAL_DIRECTION" || $0.code == "FOLLOW_UP_DIRECTION" }) {
+            let retryPrompt = prompt + "\n\n" + ChatTuningDirection.retryNote(rejected: proposal.rejected, request: request)
+            let retry = try await session.respond(to: retryPrompt, generating: ChatTuningModelProposal.self)
+            proposal = Self.validatedProposal(
+                model: retry.content,
+                document: document,
+                profile: profile,
+                unifiedMemoryGB: snapshot.silicon.unifiedMemoryGB,
+                request: request,
+                conversation: conversation
+            )
+        }
+        return proposal
     }
 
     public static func validatedProposal(
@@ -151,8 +167,11 @@ public struct ChatTuningEngine: Sendable {
                 let entry = byKey[key]
                     ?? document.entries.first(where: { $0.key.hasSuffix(".\(key)") || $0.key.hasSuffix("|\(key)") })
                 let current = entry?.value ?? ""
-                let cleaned = sanitizeProposedValue(value, current: current)
+                var cleaned = sanitizeProposedValue(value, current: current)
                 if cleaned.isEmpty { continue }
+                if let entry, ChatTuningDirection.goal(for: request, conversation: conversation) == .runSmoother {
+                    cleaned = ChatTuningDirection.expandedSmootherValue(entry: entry, proposed: cleaned)
+                }
                 if let entry, let issue = ChatTuningDirection.rejection(
                     entry: entry,
                     proposed: cleaned,
@@ -165,12 +184,48 @@ public struct ChatTuningEngine: Sendable {
                 updates[key] = cleaned
             }
         }
-        let report = GameSettingsValidator.validate(
+        var report = GameSettingsValidator.validate(
             document: document,
             updates: updates,
             profile: profile,
             unifiedMemoryGB: unifiedMemoryGB
         )
+        var recovered = false
+        let goal = ChatTuningDirection.goal(for: request, conversation: conversation)
+        if report.accepted.isEmpty, goal != .unspecified {
+            let preferred = model.changes.map(\.key)
+            let recoveredUpdates = ChatTuningDirection.recoveredUpdates(
+                document: document,
+                request: request,
+                conversation: conversation,
+                preferredKeys: preferred
+            )
+            if !recoveredUpdates.isEmpty {
+                let recoveredReport = GameSettingsValidator.validate(
+                    document: document,
+                    updates: recoveredUpdates,
+                    profile: profile,
+                    unifiedMemoryGB: unifiedMemoryGB
+                )
+                let safe = recoveredReport.accepted.filter { change in
+                    guard let entry = document.entries.first(where: { $0.key == change.key }) else { return false }
+                    return ChatTuningDirection.rejection(
+                        entry: entry,
+                        proposed: change.toValue,
+                        request: request,
+                        conversation: conversation
+                    ) == nil
+                }
+                if !safe.isEmpty {
+                    recovered = true
+                    report = GameSettingsValidationReport(
+                        accepted: safe,
+                        rejected: report.rejected + recoveredReport.rejected,
+                        warnings: report.warnings + recoveredReport.warnings
+                    )
+                }
+            }
+        }
         let rejected = directionRejected + report.rejected
         let modelSummary = model.summary.trimmingCharacters(in: .whitespacesAndNewlines)
         let summary = ChatTuningDirection.plainSummary(
@@ -180,7 +235,8 @@ public struct ChatTuningEngine: Sendable {
             document: document,
             rawChanges: raw,
             accepted: report.accepted,
-            rejected: rejected
+            rejected: rejected,
+            recovered: recovered
         )
         return ChatTuningProposal(
             summary: summary,
