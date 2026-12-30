@@ -25,10 +25,12 @@ public struct LibraryRootStore: Sendable {
     /// and standalone Wine prefixes. Missing folders are omitted.
     public static func defaultLibraryRoots(
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        volumesRoot: URL = URL(fileURLWithPath: "/Volumes")
     ) -> [URL] {
-        let candidates = [
+        var candidates = [
             home.appending(path: "Library/Application Support/CrossOver/Bottles"),
+            home.appending(path: "Library/Application Support"),
             home.appending(path: "Library/Application Support/Steam"),
             home.appending(path: "Library/Application Support/GOG.com"),
             home.appending(path: "Documents/Larian Studios"),
@@ -38,8 +40,41 @@ public struct LibraryRootStore: Sendable {
             home.appending(path: "Library/Application Support/Steam/steamapps/common"),
             home.appending(path: "Applications"),
             URL(fileURLWithPath: "/Applications"),
+            home.appending(path: ".wine"),
+            home.appending(path: ".metalsharp"),
         ]
-        return candidates.filter { fileManager.fileExists(atPath: $0.path) }
+        candidates.append(contentsOf: mountedVolumeRoots(volumesRoot: volumesRoot, fileManager: fileManager))
+        var seen = Set<String>()
+        return candidates.filter { url in
+            let key = Self.key(url)
+            return seen.insert(key).inserted && fileManager.fileExists(atPath: url.path)
+        }
+    }
+
+    /// External or extra volumes that can hold Game Porting Lab, GPTK, or Wine prefixes.
+    /// Boot, recovery, and Time Machine volumes are omitted.
+    public static func mountedVolumeRoots(
+        volumesRoot: URL = URL(fileURLWithPath: "/Volumes"),
+        fileManager: FileManager = .default
+    ) -> [URL] {
+        guard let items = try? fileManager.contentsOfDirectory(
+            at: volumesRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return items.filter { url in
+            guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return false }
+            return !isSkippedVolumeName(url.lastPathComponent)
+        }.sorted { $0.path < $1.path }
+    }
+
+    public static func isSkippedVolumeName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower == "macintosh hd"
+            || lower == "recovery"
+            || lower == "timemachine"
+            || lower == "time machine"
+            || lower.hasPrefix("com.apple.timemachine")
     }
 
     public func extraRoots() -> [String] {

@@ -276,6 +276,57 @@ struct M2PatchEngineAndRollbackTests {
         #expect(!LibraryScanner.isMASContainerPath("/Users/demo/Documents/Larian Studios/Baldur's Gate 3/graphicSettings.lsx"))
     }
 
+    @Test("Default library roots and scanner find nested Wine prefixes outside the old shallow trees")
+    func nestedPrefixDiscoveryAndDefaultRoots() throws {
+        let tmp = try makeTempDir("nested-prefix")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let home = tmp.appending(path: "home")
+        let support = home.appending(path: "Library/Application Support")
+        let nestedPrefix = support.appending(path: "Far Cry 6/Preserved Test Profile 2026-12-14/prefix")
+        try FileManager.default.createDirectory(at: nestedPrefix.appending(path: "drive_c"), withIntermediateDirectories: true)
+        try "WINE REGISTRY Version 2\n".write(to: nestedPrefix.appending(path: "system.reg"), atomically: true, encoding: .utf8)
+
+        let metalsharp = home.appending(path: ".metalsharp/prefix-ubisoft")
+        try FileManager.default.createDirectory(at: metalsharp.appending(path: "drive_c"), withIntermediateDirectories: true)
+        try "WINE REGISTRY Version 2\n".write(to: metalsharp.appending(path: "system.reg"), atomically: true, encoding: .utf8)
+
+        let volumes = tmp.appending(path: "Volumes")
+        let volumePrefix = volumes.appending(path: "GameDisk/Library/Application Support/Far Cry 6/501/ARM64-GPTK4/prefix")
+        try FileManager.default.createDirectory(at: volumePrefix.appending(path: "drive_c"), withIntermediateDirectories: true)
+        try "WINE REGISTRY Version 2\n".write(to: volumePrefix.appending(path: "system.reg"), atomically: true, encoding: .utf8)
+        try FileManager.default.createDirectory(at: volumes.appending(path: "TimeMachine"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: volumes.appending(path: "Macintosh HD"), withIntermediateDirectories: true)
+
+        let roots = LibraryRootStore.defaultLibraryRoots(home: home, volumesRoot: volumes)
+        #expect(roots.contains(where: { $0.path.hasSuffix("/Library/Application Support") }))
+        #expect(roots.contains(where: { $0.path.hasSuffix("/.metalsharp") }))
+        #expect(roots.contains(where: { $0.lastPathComponent == "GameDisk" }))
+        #expect(!roots.contains(where: { $0.lastPathComponent == "TimeMachine" }))
+        #expect(!roots.contains(where: { $0.lastPathComponent == "Macintosh HD" }))
+
+        let supportGames = LibraryScanner.scan(rootURL: support)
+        #expect(supportGames.contains(where: {
+            $0.sourceKind == .standalonePrefix
+                && ($0.registryPath ?? "").hasSuffix("/Far Cry 6/Preserved Test Profile 2026-12-14/prefix/system.reg")
+                && $0.title == "Far Cry 6"
+        }))
+        #expect(!supportGames.contains(where: { $0.sourceKind == .nativeMac && $0.title == "system.reg" }))
+
+        let metalsharpGames = LibraryScanner.scan(rootURL: home.appending(path: ".metalsharp"))
+        #expect(metalsharpGames.contains(where: {
+            ($0.registryPath ?? "").hasSuffix("/.metalsharp/prefix-ubisoft/system.reg")
+        }))
+
+        let volumeGames = LibraryScanner.scan(rootURL: volumes.appending(path: "GameDisk"))
+        #expect(volumeGames.contains(where: {
+            $0.sourceKind == .standalonePrefix
+                && ($0.registryPath ?? "").hasSuffix("/Far Cry 6/501/ARM64-GPTK4/prefix/system.reg")
+                && $0.title == "Far Cry 6"
+        }))
+        #expect(!volumeGames.contains(where: { $0.sourceKind == .nativeMac && $0.title == "system.reg" }))
+    }
+
     @Test("BackupStore archives stale RDR2 DX12 pipeline caches non-destructively")
     func archiveStaleDX12Caches() throws {
         let tmp = try makeTempDir("dx12")

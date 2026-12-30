@@ -76,7 +76,7 @@ The built app is `build/Build/Products/Release/Fallacy.app`. Copy that app to `/
 ## First run
 
 1. Open Fallacy.
-2. It scans common folders such as CrossOver Bottles, Steam, GOG, Larian Studios, CD Projekt Red, Hello Games, My Games, `~/Applications`, and `/Applications`.
+2. It scans common folders such as CrossOver Bottles, Application Support game prefixes, Steam, GOG, Larian Studios, CD Projekt Red, Hello Games, My Games, Wine homes such as `~/.wine` and `~/.metalsharp`, mounted volumes that are not the boot or backup disk, `~/Applications`, and `/Applications`.
 3. If a game lives somewhere else, use **Add Library Folder**.
 4. Open Workbench for a curated profile, review the diff, then **Backup & Apply**.
 5. Or open Tune Chat and ask for a change.

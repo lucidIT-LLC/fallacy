@@ -719,6 +719,13 @@ struct ChatTuningTests {
         ])
         #expect(dupes.count == 1)
         #expect(dupes[0].configPaths.contains("/tmp/b/gamerprofile.xml"))
+        let prefixes = GameCatalog.deduplicated([
+            DiscoveredGame(id: "fc6-home", title: "Far Cry 6", profileID: nil, sourceKind: .standalonePrefix, rootPath: "/tmp/fc6-home", configPaths: [], registryPath: "/tmp/fc6-home/system.reg", isWritable: true),
+            DiscoveredGame(id: "fc6-gptk", title: "Far Cry 6", profileID: nil, sourceKind: .standalonePrefix, rootPath: "/tmp/fc6-gptk", configPaths: [], registryPath: "/tmp/fc6-gptk/system.reg", isWritable: true),
+            DiscoveredGame(id: "fc6-native", title: "Far Cry 6", profileID: nil, sourceKind: .nativeMac, rootPath: "/tmp/fc6-native", configPaths: [], isWritable: true),
+        ])
+        #expect(prefixes.count == 3)
+        #expect(Set(prefixes.compactMap(\.registryPath)) == Set(["/tmp/fc6-home/system.reg", "/tmp/fc6-gptk/system.reg"]))
         #expect(GameCatalog.titleFromSettingsPath("/tmp/steamapps/common/Half-Life 2/hl1/videoconfig_mac.cfg") == "Half-Life 2")
         #expect(GameCatalog.shouldSkipSettingsPath("/tmp/Steam/Steam.AppBundle/Steam/Contents/MacOS/steamapps/content/app_220/depot_221/hl2/cfg/config_default.cfg"))
     }

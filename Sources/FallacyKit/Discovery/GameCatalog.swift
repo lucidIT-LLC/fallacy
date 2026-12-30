@@ -24,7 +24,7 @@ public enum GameCatalog {
         var best: [String: DiscoveredGame] = [:]
         var order: [String] = []
         for game in games {
-            let key = normalizedTitle(game.title)
+            let key = dedupeKey(game)
             if let existing = best[key] {
                 best[key] = preferred(existing, game)
             } else {
@@ -33,6 +33,18 @@ public enum GameCatalog {
             }
         }
         return order.compactMap { best[$0] }.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+    }
+
+    /// Native installs still collapse by title. Distinct Wine registries stay separate
+    /// so two Far Cry or Red Dead prefixes are both patchable.
+    public static func dedupeKey(_ game: DiscoveredGame) -> String {
+        if let registry = game.registryPath, !registry.isEmpty {
+            return "registry:\(registry)"
+        }
+        if let bottle = game.bottleConfPath, !bottle.isEmpty {
+            return "bottle:\(bottle)"
+        }
+        return "title:\(normalizedTitle(game.title))"
     }
 
     public static func normalizedTitle(_ title: String) -> String {
