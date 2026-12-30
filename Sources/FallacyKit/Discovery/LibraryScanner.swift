@@ -1,0 +1,291 @@
+import Foundation
+
+public enum DiscoveredSourceKind: String, Codable, Sendable, Equatable {
+    case crossOverBottle = "CrossOver Bottle"
+    case standalonePrefix = "Standalone Prefix"
+    case nativeMac = "Native Mac"
+    case masContainer = "MAS Container (Read-Only)"
+}
+
+public struct DiscoveredGame: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let title: String
+    public let profileID: String?
+    public let sourceKind: DiscoveredSourceKind
+    public let rootPath: String
+    public let configPaths: [String]
+    public let registryPath: String?
+    public let bottleConfPath: String?
+    public let isWritable: Bool
+    public let readOnlyReason: String?
+    public let isHadronInprocSync: Bool
+    public let os28Readiness: OS28Readiness
+
+    public init(
+        id: String,
+        title: String,
+        profileID: String?,
+        sourceKind: DiscoveredSourceKind,
+        rootPath: String,
+        configPaths: [String],
+        registryPath: String? = nil,
+        bottleConfPath: String? = nil,
+        isWritable: Bool,
+        readOnlyReason: String? = nil,
+        isHadronInprocSync: Bool = false,
+        os28Readiness: OS28Readiness = .unknown
+    ) {
+        self.id = id
+        self.title = title
+        self.profileID = profileID
+        self.sourceKind = sourceKind
+        self.rootPath = rootPath
+        self.configPaths = configPaths
+        self.registryPath = registryPath
+        self.bottleConfPath = bottleConfPath
+        self.isWritable = isWritable
+        self.readOnlyReason = readOnlyReason
+        self.isHadronInprocSync = isHadronInprocSync
+        self.os28Readiness = os28Readiness
+    }
+}
+
+/// Scans default and extra library folders for CrossOver bottles, standalone Wine/Hadron prefixes,
+/// native Mac game configs (Steam/GOG/standalone), and honestly tags Mac App Store containers as read-only.
+public enum LibraryScanner {
+    public static func isMASContainerPath(_ path: String) -> Bool {
+        let normalized = (path as NSString).standardizingPath
+        return normalized.contains("/Library/Containers/") || normalized.contains("/Library/Group Containers/")
+    }
+
+    public static func scanLibraries(_ roots: LibraryRootStore) -> [DiscoveredGame] {
+        var found: [DiscoveredGame] = []
+        var seenIDs: Set<String> = []
+        for path in roots.libraryRootPaths {
+            let rootURL = URL(fileURLWithPath: path)
+            for game in scan(rootURL: rootURL) where seenIDs.insert(game.id).inserted {
+                found.append(game)
+            }
+        }
+        return found.sorted { $0.title < $1.title }
+    }
+
+    public static func scanBookmarks(_ bookmarks: LibraryRootStore) -> [DiscoveredGame] {
+        scanLibraries(bookmarks)
+    }
+
+    public static func scan(rootURL: URL) -> [DiscoveredGame] {
+        let fm = FileManager.default
+        let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL
+        var results: [DiscoveredGame] = []
+
+        // Check if root itself is a MAS container
+        if isMASContainerPath(resolvedRoot.path) {
+            results.append(DiscoveredGame(
+                id: "mas-\(resolvedRoot.path)",
+                title: resolvedRoot.lastPathComponent,
+                profileID: nil,
+                sourceKind: .masContainer,
+                rootPath: resolvedRoot.path,
+                configPaths: [],
+                isWritable: false,
+                readOnlyReason: "Mac App Store sandboxed container (~/Library/Containers) — hardware-advised read-only.",
+                os28Readiness: .os28ReadyNative
+            ))
+            return results
+        }
+
+        // 1. Check for CrossOver bottles (cxbottle.conf) or standalone Wine prefixes (system.reg + drive_c)
+        let candidates = directAndChildDirectories(at: resolvedRoot, maxDepth: 2)
+        var consumedRoots: Set<String> = []
+
+        for dir in candidates {
+            let cxConf = dir.appending(path: "cxbottle.conf")
+            let sysReg = dir.appending(path: "system.reg")
+            let driveC = dir.appending(path: "drive_c")
+
+            if fm.fileExists(atPath: cxConf.path) {
+                let audit = MachOAuditor.auditAppBundle(at: dir)
+                let configs = findKnownConfigs(in: dir)
+                let inferred = inferProfile(from: configs, fallbackName: dir.lastPathComponent)
+                results.append(DiscoveredGame(
+                    id: "cx-\(dir.path)",
+                    title: inferred.title,
+                    profileID: inferred.profileID,
+                    sourceKind: .crossOverBottle,
+                    rootPath: dir.path,
+                    configPaths: configs.map(\.path),
+                    registryPath: fm.fileExists(atPath: sysReg.path) ? sysReg.path : nil,
+                    bottleConfPath: cxConf.path,
+                    isWritable: true,
+                    isHadronInprocSync: false,
+                    os28Readiness: audit.readiness
+                ))
+                consumedRoots.insert(dir.path)
+            } else if fm.fileExists(atPath: sysReg.path) && fm.fileExists(atPath: driveC.path) {
+                let configs = findKnownConfigs(in: dir)
+                let inferred = inferProfile(from: configs, fallbackName: dir.lastPathComponent)
+                let isHadron = dir.path.lowercased().contains("hadron")
+                    || dir.path.lowercased().contains("kingdom come")
+                    || fm.fileExists(atPath: dir.appending(path: "drive_c/KCD").path)
+                results.append(DiscoveredGame(
+                    id: "prefix-\(dir.path)",
+                    title: inferred.title,
+                    profileID: inferred.profileID,
+                    sourceKind: .standalonePrefix,
+                    rootPath: dir.path,
+                    configPaths: configs.map(\.path),
+                    registryPath: sysReg.path,
+                    bottleConfPath: nil,
+                    isWritable: true,
+                    isHadronInprocSync: isHadron,
+                    os28Readiness: isHadron ? .os28ReadyARM64EC : .unknown
+                ))
+                consumedRoots.insert(dir.path)
+            }
+        }
+
+        // 2. Scan for native Mac game config signatures (BG3, Cyberpunk 2077, No Man's Sky)
+        let nativeConfigs = findKnownConfigs(in: resolvedRoot)
+        for cfg in nativeConfigs {
+            // Skip configs already claimed by a Wine prefix/bottle
+            if consumedRoots.contains(where: { cfg.path.hasPrefix($0 + "/") }) { continue }
+            let inferred = inferProfile(from: [cfg], fallbackName: cfg.deletingLastPathComponent().lastPathComponent)
+            let isMAS = isMASContainerPath(cfg.path)
+            let gameRoot = cfg.deletingLastPathComponent().path
+            results.append(DiscoveredGame(
+                id: "native-\(cfg.path)",
+                title: inferred.title,
+                profileID: inferred.profileID,
+                sourceKind: isMAS ? .masContainer : .nativeMac,
+                rootPath: gameRoot,
+                configPaths: [cfg.path],
+                isWritable: !isMAS,
+                readOnlyReason: isMAS ? "Mac App Store container — read-only hardware-advised." : nil,
+                os28Readiness: .os28ReadyNative
+            ))
+        }
+
+        return results
+    }
+
+    private static func directAndChildDirectories(at root: URL, maxDepth: Int) -> [URL] {
+        var dirs: [URL] = [root]
+        func walk(_ current: URL, depth: Int) {
+            guard depth < maxDepth else { return }
+            guard let items = try? FileManager.default.contentsOfDirectory(
+                at: current,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+            for item in items {
+                guard (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                dirs.append(item)
+                if item.pathExtension.lowercased() != "app" {
+                    walk(item, depth: depth + 1)
+                }
+            }
+        }
+        walk(root, depth: 0)
+        return dirs
+    }
+
+    private static let knownConfigFilenames: Set<String> = [
+        "system.xml",
+        "attributes.xml",
+        "user.cfg",
+        "graphicsettings.lsx",
+        "usersettings.json",
+        "tkgraphicssettings.mxml",
+    ]
+
+    /// Config files live a handful of folders below a library root. Do not walk whole `.app` trees.
+    public static let maxConfigSearchDepth = 12
+
+    private static func findKnownConfigs(in root: URL) -> [URL] {
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else { return [] }
+
+        var found: [URL] = []
+        for case let fileURL as URL in enumerator {
+            if enumerator.level > maxConfigSearchDepth {
+                enumerator.skipDescendants()
+                continue
+            }
+            let name = fileURL.lastPathComponent.lowercased()
+            guard knownConfigFilenames.contains(name) else { continue }
+            // Avoid grabbing unrelated system.xml files outside Rockstar/RDR2 or test fixtures
+            if name == "system.xml" {
+                let pathLower = fileURL.path.lowercased()
+                if !(pathLower.contains("red dead") || pathLower.contains("rdr2") || pathLower.contains("settings")) {
+                    continue
+                }
+            }
+            found.append(fileURL.resolvingSymlinksInPath().standardizedFileURL)
+            if found.count >= 32 { break }
+        }
+        return found.sorted { $0.path < $1.path }
+    }
+
+    private static func inferProfile(from configs: [URL], fallbackName: String) -> (profileID: String?, title: String) {
+        for cfg in configs {
+            let name = cfg.lastPathComponent.lowercased()
+            let full = cfg.path.lowercased()
+            if name == "system.xml" && (full.contains("red dead") || full.contains("rdr2") || full.contains("rockstar")) {
+                return ("rdr2", "Red Dead Redemption 2")
+            }
+            if name == "user.cfg" || (name == "attributes.xml" && full.contains("kingdom")) {
+                return ("kcd1", "Kingdom Come: Deliverance")
+            }
+            if name == "graphicsettings.lsx" {
+                return ("bg3-mac", "Baldur's Gate 3 (Mac)")
+            }
+            if name == "usersettings.json" && (full.contains("cyberpunk") || full.contains("cd projekt")) {
+                return ("cp2077-mac", "Cyberpunk 2077 (Mac)")
+            }
+            if name == "tkgraphicssettings.mxml" {
+                return ("nms-mac", "No Man's Sky (Mac)")
+            }
+        }
+        return (nil, fallbackName)
+    }
+}
+
+/// One library walk: discovered games plus OS28 bundle audits.
+public struct LibraryDiscoveryResult: Sendable {
+    public let games: [DiscoveredGame]
+    public let audits: [AppBundleAuditReport]
+
+    public init(games: [DiscoveredGame], audits: [AppBundleAuditReport]) {
+        self.games = games
+        self.audits = audits
+    }
+
+    public func os28Summary(selfBundleStatus: OS28Readiness) -> OS28FleetSummary {
+        let blocked = audits.filter { $0.readiness == .rosettaBlocked }.count
+        return OS28FleetSummary(
+            scannedBundles: audits.count,
+            os28ReadyCount: audits.count - blocked,
+            rosettaBlockedCount: blocked,
+            selfBundleStatus: selfBundleStatus
+        )
+    }
+}
+
+extension LibraryScanner {
+    public static func discover(_ roots: LibraryRootStore) -> LibraryDiscoveryResult {
+        let games = scanLibraries(roots)
+        var audits: [AppBundleAuditReport] = []
+        var seen: Set<String> = []
+        for path in roots.libraryRootPaths {
+            let reports = MachOAuditor.scanDirectoryForAppBundles(at: URL(fileURLWithPath: path), maxDepth: 2)
+            for report in reports where seen.insert(report.id).inserted {
+                audits.append(report)
+            }
+        }
+        return LibraryDiscoveryResult(games: games, audits: audits)
+    }
+}
