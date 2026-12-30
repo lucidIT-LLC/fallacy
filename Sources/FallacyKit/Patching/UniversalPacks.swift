@@ -33,15 +33,35 @@ public struct UniversalPackPreview: Sendable, Equatable {
 /// 2. CrossOver `WINEMSYNC=1` & diagnostic HUD/overlay hygiene (Hadron `inproc_sync`-aware).
 public enum UniversalPacks {
     public static let winebusSection = #"System\\CurrentControlSet\\Services\\winebus"#
+    public static let winebusControlSetSection = #"System\\ControlSet001\\Services\\winebus"#
     public static let dualSenseTriad: [String: WineRegistryValue] = [
         "Enable SDL": .dword(1),
         "Map Controllers": .dword(1),
         "DisableHidraw": .dword(1),
     ]
 
+    /// Wine prefixes store winebus under CurrentControlSet, ControlSet001, or both.
+    /// Patch every section that is already present. If neither exists, create CurrentControlSet.
+    public static func winebusSectionPaths(in reg: String) -> [String] {
+        var paths: [String] = []
+        if reg.contains("[\(winebusControlSetSection)]") {
+            paths.append(winebusControlSetSection)
+        }
+        if reg.contains("[\(winebusSection)]") {
+            paths.append(winebusSection)
+        }
+        if paths.isEmpty {
+            paths.append(winebusSection)
+        }
+        return paths
+    }
+
     public static func previewDualSenseWinebusPack(systemRegURL: URL) throws -> UniversalPackPreview {
         let before = (try? String(contentsOf: systemRegURL, encoding: .utf8)) ?? ""
-        let after = WineRegistryPatcher.patch(reg: before, sectionPath: winebusSection, values: dualSenseTriad)
+        var after = before
+        for section in winebusSectionPaths(in: before) {
+            after = WineRegistryPatcher.patch(reg: after, sectionPath: section, values: dualSenseTriad)
+        }
         let diff = UnifiedDiffBuilder.diff(before: before, after: after)
         return UniversalPackPreview(
             packName: "DualSense winebus XInput Triad",

@@ -40,7 +40,7 @@ struct ConnectChatPanel: View {
                             Text("Connect Your Chat")
                                 .font(.title2.weight(.bold))
                                 .foregroundStyle(FLColor.textPrimary)
-                            FLStatusChip("8 Typed Tools \u{00B7} Zero Shell", systemImage: "lock.shield.fill", tone: .ready)
+                            FLStatusChip("\(MCPServer.tools.count) Typed Tools \u{00B7} Zero Shell", systemImage: "lock.shield.fill", tone: .ready)
                         }
                         Text("Pair Claude, Claude Code, Codex, Cursor, or Grok directly to Fallacy’s single-binary `--mcp` stdio bridge.")
                             .font(.callout)
@@ -66,7 +66,7 @@ struct ConnectChatPanel: View {
                     }
                 }
 
-                // Main 2-column Pairing Instructions + 8-Tool Inventory
+                // Main 2-column Pairing Instructions + tool inventory
                 HStack(alignment: .top, spacing: 14) {
                     // Left: Step-by-step + Copyable Snippet
                     VStack(alignment: .leading, spacing: 12) {
@@ -166,7 +166,7 @@ struct ConnectChatPanel: View {
                     // Right: Registered 8-Tool Inventory
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("8 REGISTERED MCP TOOLS")
+                            Text("REGISTERED MCP TOOLS")
                                 .font(.caption.weight(.bold))
                                 .tracking(0.8)
                                 .foregroundStyle(FLColor.accentText)

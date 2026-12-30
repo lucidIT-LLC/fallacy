@@ -19,3 +19,5 @@ Fallacy profiles are schema-checked configs with tests. A profile is ready when 
 - Wine, CrossOver, GPTK, or game binaries
 - Real user home paths, emails, or device IDs
 - Claims that a game is supported if it has no profile and no test
+
+Any-game Tune Chat can still read a text settings file without a curated profile. A curated profile is for guarded knobs, presets, and fixture-backed recommendations.

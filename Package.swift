@@ -17,6 +17,7 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("GameController"),
                 .linkedFramework("AppKit"),
+                .linkedFramework("FoundationModels"),
             ]
         ),
         .executableTarget(

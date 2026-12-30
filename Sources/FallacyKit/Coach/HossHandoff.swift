@@ -32,7 +32,7 @@ public enum PowerCLIBoundarySpec {
             reason: "Writes game configs inside default and extra library folders, with atomic BackupStore snapshots."
         ),
         PowerCLIBoundaryRule(
-            capability: "8-Tool Single-Binary `--mcp` Stdio Server",
+            capability: "12-Tool Single-Binary `--mcp` Stdio Server",
             owner: "Fallacy.app",
             reason: "Typed JSON-RPC 2.0 tools; zero raw shell execution."
         ),

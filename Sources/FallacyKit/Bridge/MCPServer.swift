@@ -2,7 +2,7 @@ import Foundation
 
 /// Zero-dependency JSON-RPC 2.0 MCP server over newline-delimited stdio.
 /// Served identically by `Fallacy.app/Contents/MacOS/Fallacy --mcp` and `fallacy-mcp`.
-/// Strictly 8 typed tools — zero arbitrary shell or subprocess execution.
+/// Typed tools only — zero arbitrary shell or subprocess execution.
 public actor MCPServer {
     public static let defaultProtocolVersion = "2025-06-18"
     public let version: String
@@ -85,6 +85,30 @@ public actor MCPServer {
             description: "Atomically restores a chosen BackupStore snapshot by snapshot_id and verifies byte-for-byte SHA-256 integrity on every restored file.",
             schema: #"{"type":"object","properties":{"snapshot_id":{"type":"string","description":"Exact BackupSnapshot ID returned by backup_list or profile_apply."}},"required":["snapshot_id"]}"#
         ),
+        ToolSpec(
+            name: "settings_locate",
+            accessMode: "Read",
+            description: "Finds readable game settings files for installed games, including titles outside the five curated profiles. Binary or encrypted files are reported plainly.",
+            schema: #"{"type":"object","properties":{"path":{"type":"string","description":"Optional game folder or settings file. Omit to scan default and extra library folders."}}}"#
+        ),
+        ToolSpec(
+            name: "settings_read",
+            accessMode: "Read",
+            description: "Reads recognized keys and current values from one game settings file. Does not write.",
+            schema: #"{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to a recognized game settings file."}},"required":["path"]}"#
+        ),
+        ToolSpec(
+            name: "settings_preview",
+            accessMode: "Read (Dry-Run)",
+            description: "Validates proposed key/value changes against existing keys, types, and ranges, then returns a plain-language preview and diff without writing.",
+            schema: #"{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to a recognized game settings file."},"updates":{"type":"object","additionalProperties":{"type":"string"},"description":"Existing setting key -> proposed value."},"profile_id":{"type":"string","description":"Optional curated profile ID used as extra guidance."}},"required":["path","updates"]}"#
+        ),
+        ToolSpec(
+            name: "settings_apply",
+            accessMode: "Write (Guarded)",
+            description: "Applies validated changes to one recognized game settings file after a SHA-256 backup. Refuses unknown keys, binary files, Mac App Store containers, and any path that is not a game settings file.",
+            schema: #"{"type":"object","properties":{"path":{"type":"string","description":"Absolute path to a writable recognized game settings file."},"updates":{"type":"object","additionalProperties":{"type":"string"},"description":"Existing setting key -> proposed value."},"profile_id":{"type":"string","description":"Optional curated profile ID used as extra guidance."},"game_title":{"type":"string","description":"Optional game title for the backup and ProcessGuard."},"reason":{"type":"string","description":"Optional human-readable snapshot reason."}},"required":["path","updates"]}"#
+        ),
     ]
 
     /// Handles one newline-delimited JSON-RPC 2.0 line. Returns `nil` for notifications.
@@ -111,7 +135,7 @@ public actor MCPServer {
                     "title": "Fallacy™ — Game Tuner for Apple Silicon",
                     "version": version,
                 ],
-                "instructions": "Fallacy provides 8 typed tools for live Apple Silicon & IOKit EDID telemetry, pure-Swift Mach-O OS28 Zero-Rosetta auditing, guarded game config inspection/patching with atomic SHA-256 rollback, and Was HOSS diagnostics. Zero arbitrary shell execution.",
+                "instructions": "Fallacy provides typed tools for live Apple Silicon & IOKit EDID telemetry, pure-Swift Mach-O OS28 Zero-Rosetta auditing, curated profile patching, any-game settings locate/read/preview/apply with atomic SHA-256 rollback, and Was HOSS diagnostics. Writes stay limited to recognized game settings files. Zero arbitrary shell execution.",
             ])
 
         case "ping":
@@ -150,7 +174,7 @@ public actor MCPServer {
         }
     }
 
-    // MARK: - Tool Dispatch (Strictly 8 Typed Tools)
+    // MARK: - Tool Dispatch (typed tools only)
 
     private func call(_ name: String, _ args: [String: Any]) throws -> String {
         switch name {
@@ -292,7 +316,10 @@ public actor MCPServer {
             if let snap = backupStore.listSnapshots().first(where: { $0.id == snapID }) {
                 for file in snap.files {
                     let u = URL(fileURLWithPath: file.originalPath)
-                    if !bookmarks.covers(u) {
+                    let recognized = GameSettingsLocator.isRecognizedSettingsFile(u)
+                    let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+                    let underHome = u.standardizedFileURL.path.hasPrefix(home + "/")
+                    if !bookmarks.covers(u) && !(recognized && underHome) {
                         throw FallacyError.sandboxDenied(
                             "Refused rollback of '\(file.originalPath)'. Add its parent folder as an extra library folder first."
                         )
@@ -300,6 +327,81 @@ public actor MCPServer {
                 }
             }
             let receipt = try backupStore.rollback(snapshotID: snapID, bookmarks: bookmarks)
+            return try encode(receipt)
+
+        case "settings_locate":
+            if let rawPath = args["path"] as? String, !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let targetURL = try resolveSettingsAccessURL(rawPath, requireRecognizedFile: false)
+                let located = bookmarks.withAccessSync(targetURL) {
+                    locateSettings(at: targetURL)
+                }
+                return try encode(located)
+            }
+            return try encode(GameSettingsLocator.locate(roots: bookmarks))
+
+        case "settings_read":
+            guard let rawPath = args["path"] as? String, !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw FallacyError.invalidInput("Missing required 'path' argument.")
+            }
+            let targetURL = try resolveSettingsAccessURL(rawPath, requireRecognizedFile: true)
+            let document = try bookmarks.withAccessSync(targetURL) {
+                try GameSettingsCodec.load(from: targetURL)
+            }
+            let payload = SettingsReadPayload(
+                path: targetURL.path,
+                format: document.format.rawValue,
+                readable: document.isReadable,
+                unavailableReason: document.unavailableReason,
+                settings: document.entries
+            )
+            return try encode(payload)
+
+        case "settings_preview":
+            let (document, profile, snapshot) = try loadSettingsDocument(from: args)
+            let updates = stringMap(args["updates"])
+            let preview = try GameSettingsApplier.preview(
+                document: document,
+                updates: updates,
+                profile: profile,
+                unifiedMemoryGB: snapshot.silicon.unifiedMemoryGB
+            )
+            let payload = SettingsPreviewPayload(
+                path: document.url.path,
+                summary: preview.plainLanguage.joined(separator: " "),
+                changes: preview.report.accepted,
+                warnings: preview.report.warnings,
+                diffLines: preview.diffLines.map { ($0.kind == .removed ? "- " : ($0.kind == .added ? "+ " : "  ")) + $0.text }
+            )
+            return try encode(payload)
+
+        case "settings_apply":
+            let (document, profile, snapshot) = try loadSettingsDocument(from: args)
+            if LibraryScanner.isMASContainerPath(document.url.path) {
+                throw FallacyError.sandboxDenied(
+                    "Refused write to Mac App Store sandboxed container path '\(document.url.path)'. MAS game configs are strictly read-only."
+                )
+            }
+            let updates = stringMap(args["updates"])
+            let title = (args["game_title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let gameTitle = (title?.isEmpty == false) ? title! : document.url.deletingLastPathComponent().lastPathComponent
+            let reason = (args["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let applied = try GameSettingsApplier.apply(
+                document: document,
+                updates: updates,
+                gameID: profile?.id ?? "settings",
+                gameTitle: gameTitle,
+                backupStore: backupStore,
+                bookmarks: bookmarks,
+                profile: profile,
+                unifiedMemoryGB: snapshot.silicon.unifiedMemoryGB,
+                reason: (reason?.isEmpty == false) ? reason : "MCP settings_apply"
+            )
+            let receipt = SettingsApplyReceiptPayload(
+                path: document.url.path,
+                snapshotID: applied.snapshot.id,
+                changes: applied.changes,
+                diffLines: applied.diffLines.map { ($0.kind == .removed ? "- " : ($0.kind == .added ? "+ " : "  ")) + $0.text }
+            )
             return try encode(receipt)
 
         default:
@@ -318,6 +420,69 @@ public actor MCPServer {
             )
         }
         return targetURL
+    }
+
+    private func resolveSettingsAccessURL(_ rawPath: String, requireRecognizedFile: Bool) throws -> URL {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let targetURL = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL
+        if LibraryScanner.isMASContainerPath(targetURL.path) {
+            throw FallacyError.sandboxDenied(
+                "Refused access to '\(targetURL.path)'. Mac App Store game configs stay read-only."
+            )
+        }
+        let covered = bookmarks.covers(targetURL)
+        let gameLocation = GameSettingsLocator.looksLikeGameLocation(targetURL.path)
+        guard covered || gameLocation else {
+            throw FallacyError.sandboxDenied(
+                "Refused access to '\(targetURL.path)'. Fallacy only opens game settings files in library folders or known game locations."
+            )
+        }
+        if requireRecognizedFile {
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: targetURL.path, isDirectory: &isDir), !isDir.boolValue else {
+                throw FallacyError.invalidInput("settings tools need a settings file path, not a folder.")
+            }
+            guard GameSettingsLocator.isRecognizedSettingsFile(targetURL) else {
+                throw FallacyError.sandboxDenied(
+                    "Refused '\(targetURL.path)'. Fallacy only reads and writes recognized game settings files."
+                )
+            }
+        }
+        return targetURL
+    }
+
+    private func locateSettings(at url: URL) -> [LocatedGameSettings] {
+        var isDir: ObjCBool = false
+        FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+        if !isDir.boolValue {
+            return [GameSettingsLocator.inspect(path: url.path, gameTitle: url.deletingLastPathComponent().lastPathComponent, writableHint: true)]
+        }
+        return GameSettingsLocator.findSettingsFiles(in: url).map {
+            GameSettingsLocator.inspect(path: $0.path, gameTitle: url.lastPathComponent, writableHint: true)
+        }
+    }
+
+    private func loadSettingsDocument(from args: [String: Any]) throws -> (GameSettingsDocument, GameTuningProfile?, HardwareSnapshot) {
+        guard let rawPath = args["path"] as? String, !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw FallacyError.invalidInput("Missing required 'path' argument.")
+        }
+        let targetURL = try resolveSettingsAccessURL(rawPath, requireRecognizedFile: true)
+        let document = try GameSettingsCodec.load(from: targetURL)
+        let snapshot = HardwareProbe.capture(bookmarks: bookmarks, includeBookmarkedOS28Audit: false)
+        var profile: GameTuningProfile?
+        if let profileID = (args["profile_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !profileID.isEmpty {
+            profile = WorkbenchCatalog.profiles(for: snapshot).first(where: { $0.id == profileID })
+        }
+        return (document, profile, snapshot)
+    }
+
+    private func stringMap(_ raw: Any?) -> [String: String] {
+        guard let dict = raw as? [String: Any] else { return [:] }
+        var out: [String: String] = [:]
+        for (key, value) in dict {
+            out[key] = String(describing: value)
+        }
+        return out
     }
 
     private func resolveConfiguredProfile(from args: [String: Any]) throws -> (GameTuningProfile, HardwareSnapshot) {
@@ -374,7 +539,7 @@ public actor MCPServer {
         }
 
         // Directory inspection: locate known configs, Wine system.reg winebus section, cxbottle.conf, and key logs.
-        let knownConfigs = ["system.xml", "user.cfg", "attributes.xml", "graphicSettings.lsx", "UserSettings.json", "TKGRAPHICSSETTINGS.MXML"]
+        let knownConfigs = Array(GameSettingsLocator.recognizedFilenames)
         let knownLogs = ["kcd.log", "launch.log", "socialclub.log", "launcher.log"]
 
         let resolvedRoot = url.resolvingSymlinksInPath().standardizedFileURL
@@ -391,7 +556,7 @@ public actor MCPServer {
                     continue
                 }
                 let fileName = itemURL.lastPathComponent
-                if configExcerpt == nil, knownConfigs.contains(where: { $0.caseInsensitiveCompare(fileName) == .orderedSame }) {
+                if configExcerpt == nil, knownConfigs.contains(where: { $0.caseInsensitiveCompare(fileName) == .orderedSame }) || GameSettingsLocator.isRecognizedSettingsFile(itemURL) {
                     if let text = try? String(contentsOf: itemURL, encoding: .utf8) {
                         configExcerpt = "// \(itemURL.path)\n" + String(text.prefix(12_000))
                     }
@@ -507,6 +672,29 @@ public struct ProfileApplyReceiptPayload: Codable, Sendable, Equatable {
     public let diffLines: [String]
 }
 
+public struct SettingsReadPayload: Codable, Sendable, Equatable {
+    public let path: String
+    public let format: String
+    public let readable: Bool
+    public let unavailableReason: String?
+    public let settings: [GameSettingsEntry]
+}
+
+public struct SettingsPreviewPayload: Codable, Sendable, Equatable {
+    public let path: String
+    public let summary: String
+    public let changes: [GameSettingsChange]
+    public let warnings: [ProfileValidationIssue]
+    public let diffLines: [String]
+}
+
+public struct SettingsApplyReceiptPayload: Codable, Sendable, Equatable {
+    public let path: String
+    public let snapshotID: String
+    public let changes: [GameSettingsChange]
+    public let diffLines: [String]
+}
+
 public enum MCPStdioRunner {
     /// Reads newline-delimited JSON-RPC requests from stdin and writes responses to stdout.
     public static func run(
@@ -515,7 +703,7 @@ public enum MCPStdioRunner {
         backupStore: BackupStore = BackupStore()
     ) async {
         let server = MCPServer(version: version, bookmarks: bookmarks, backupStore: backupStore)
-        FileHandle.standardError.write(Data("fallacy MCP server ready (stdio, 8 typed tools, v\(version))\n".utf8))
+        FileHandle.standardError.write(Data("fallacy MCP server ready (stdio, \(MCPServer.tools.count) typed tools, v\(version))\n".utf8))
         while let line = readLine(strippingNewline: true) {
             if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
             if let reply = await server.handle(line: line) {

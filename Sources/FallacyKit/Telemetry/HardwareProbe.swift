@@ -3,6 +3,7 @@ import Darwin
 import Metal
 import CoreGraphics
 import IOKit
+import IOKit.ps
 import AppKit
 
 /// Pure-Swift live Apple Silicon, Metal, IOKit EDID, and HID/GameController hardware probe.
@@ -16,14 +17,66 @@ public enum HardwareProbe {
         let displays = probeDisplays()
         let controllers = ControllerProbe.probe()
         let os28 = probeOS28Summary(bookmarks: bookmarks, includeBookmarks: includeBookmarkedOS28Audit)
+        let machineState = probeMachineState(silicon: silicon)
         return HardwareSnapshot(
             capturedAt: .now,
             isSandboxed: false,
             silicon: silicon,
             displays: displays,
             controllers: controllers,
-            os28Summary: os28
+            os28Summary: os28,
+            machineState: machineState
         )
+    }
+
+    public static func probeMachineState(silicon: SiliconTelemetry) -> MachineStateTelemetry {
+        let thermal: String
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: thermal = "nominal"
+        case .fair: thermal = "fair"
+        case .serious: thermal = "serious"
+        case .critical: thermal = "critical"
+        @unknown default: thermal = "unknown"
+        }
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let powerSource = readPowerSource()
+        let headroom = classifyHeadroom(
+            silicon: silicon,
+            thermalState: thermal,
+            isLowPowerModeEnabled: lowPower
+        )
+        return MachineStateTelemetry(
+            thermalState: thermal,
+            isLowPowerModeEnabled: lowPower,
+            powerSource: powerSource,
+            headroom: headroom
+        )
+    }
+
+    public static func classifyHeadroom(
+        silicon: SiliconTelemetry,
+        thermalState: String,
+        isLowPowerModeEnabled: Bool
+    ) -> MachineHeadroom {
+        if isLowPowerModeEnabled || thermalState == "serious" || thermalState == "critical" {
+            return .constrained
+        }
+        if silicon.unifiedMemoryGB < 16 || (silicon.gpuCoreCount ?? 8) <= 8 && silicon.unifiedMemoryGB < 24 {
+            return .constrained
+        }
+        if silicon.unifiedMemoryGB >= 32, thermalState == "nominal" || thermalState == "fair" {
+            return .ample
+        }
+        return .balanced
+    }
+
+    private static func readPowerSource() -> String {
+        guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(blob)?.takeRetainedValue() as String?,
+              !type.isEmpty else {
+            return "unknown"
+        }
+        return type
     }
 
     // MARK: Silicon & Metal
@@ -113,6 +166,13 @@ public enum HardwareProbe {
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
         if displayCount > 0 {
             CGGetActiveDisplayList(displayCount, &ids, &displayCount)
+        } else {
+            // A sleeping display drops out of the active list but stays online.
+            CGGetOnlineDisplayList(0, nil, &displayCount)
+            ids = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+            if displayCount > 0 {
+                CGGetOnlineDisplayList(displayCount, &ids, &displayCount)
+            }
         }
 
         let iokitEDIDs = readIOKitDisplayAttributes()

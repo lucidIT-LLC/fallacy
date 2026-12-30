@@ -57,12 +57,12 @@ public enum ChatClient: String, CaseIterable, Identifiable, Sendable {
             return [
                 "Open Claude → Settings → Developer → Edit Config (claude_desktop_config.json).",
                 "Paste the mcpServers JSON entry below pointing at Fallacy’s single-binary --mcp entrypoint.",
-                "Relaunch Claude Desktop — all 8 Fallacy tools appear with zero shell access.",
+                "Relaunch Claude Desktop — Fallacy’s typed tools appear with zero shell access.",
             ]
         case .claudeCode:
             return [
                 "Run the command below in Terminal to register Fallacy at user scope.",
-                "Launch Claude Code and run /mcp to verify all 8 Fallacy tools are connected.",
+                "Launch Claude Code and run /mcp to verify Fallacy’s typed tools are connected.",
             ]
         case .codex:
             return [

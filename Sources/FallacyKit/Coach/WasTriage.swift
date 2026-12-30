@@ -172,6 +172,16 @@ public struct WasTriageEngine: Sendable {
         var lines: [String] = []
         let s = snapshot.silicon
         lines.append("Silicon: \(s.chipName) (\(s.machineModel)), \(s.coreTopologyLabel), \(s.unifiedMemoryGB) GB unified RAM, \(s.metalTier), MetalFX=\(s.supportsMetalFX)")
+        let machine = snapshot.machineState
+        lines.append("Machine state: thermal \(machine.thermalState), lowPower=\(machine.isLowPowerModeEnabled), power=\(machine.powerSource), headroom=\(machine.headroom.rawValue)")
+        switch machine.headroom {
+        case .ample:
+            lines.append("This Mac can take higher settings. A better-looking goal may open quality further. A smoother goal should still cut real load.")
+        case .constrained:
+            lines.append("This Mac needs lighter settings. A smoother goal should back expensive options off further. A better-looking goal should stay modest.")
+        case .balanced:
+            lines.append("This Mac is in a middle band. Prefer one safe step.")
+        }
         if let d = snapshot.primaryDisplay {
             let nits = d.edidMaxLuminanceNits.map { String(format: "%.1f nits peak", $0) } ?? "EDR fallback"
             let avg = d.edidMaxFrameAverageNits.map { String(format: "%.1f nits avg", $0) } ?? "N/A"

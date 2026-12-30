@@ -58,16 +58,46 @@ public enum LibraryScanner {
         return normalized.contains("/Library/Containers/") || normalized.contains("/Library/Group Containers/")
     }
 
-    public static func scanLibraries(_ roots: LibraryRootStore) -> [DiscoveredGame] {
+    public static func scanLibraries(_ roots: LibraryRootStore, includeInstalledFolders: Bool = true) -> [DiscoveredGame] {
         var found: [DiscoveredGame] = []
         var seenIDs: Set<String> = []
         for path in roots.libraryRootPaths {
             let rootURL = URL(fileURLWithPath: path)
             for game in scan(rootURL: rootURL) where seenIDs.insert(game.id).inserted {
-                found.append(game)
+                found.append(enrich(game))
             }
         }
+        if includeInstalledFolders, roots.includeDefaultRoots {
+            return GameCatalog.discover(roots: roots)
+        }
         return found.sorted { $0.title < $1.title }
+    }
+
+    public static func inferredProfileID(for files: [URL]) -> String? {
+        inferProfile(from: files, fallbackName: files.first?.deletingLastPathComponent().lastPathComponent ?? "").profileID
+    }
+
+    private static func enrich(_ game: DiscoveredGame) -> DiscoveredGame {
+        var paths = game.configPaths
+        let extra = GameSettingsLocator.findSettingsFiles(in: URL(fileURLWithPath: game.rootPath)).map(\.path)
+        for path in extra where !paths.contains(path) {
+            paths.append(path)
+        }
+        guard paths != game.configPaths else { return game }
+        return DiscoveredGame(
+            id: game.id,
+            title: game.title,
+            profileID: game.profileID ?? inferredProfileID(for: paths.map { URL(fileURLWithPath: $0) }),
+            sourceKind: game.sourceKind,
+            rootPath: game.rootPath,
+            configPaths: paths,
+            registryPath: game.registryPath,
+            bottleConfPath: game.bottleConfPath,
+            isWritable: game.isWritable,
+            readOnlyReason: game.readOnlyReason,
+            isHadronInprocSync: game.isHadronInprocSync,
+            os28Readiness: game.os28Readiness
+        )
     }
 
     public static func scanBookmarks(_ bookmarks: LibraryRootStore) -> [DiscoveredGame] {
@@ -96,7 +126,7 @@ public enum LibraryScanner {
         }
 
         // 1. Check for CrossOver bottles (cxbottle.conf) or standalone Wine prefixes (system.reg + drive_c)
-        let candidates = directAndChildDirectories(at: resolvedRoot, maxDepth: 2)
+        let candidates = prefixSearchDirectories(at: resolvedRoot, maxDepth: maxPrefixSearchDepth)
         var consumedRoots: Set<String> = []
 
         for dir in candidates {
@@ -107,10 +137,10 @@ public enum LibraryScanner {
             if fm.fileExists(atPath: cxConf.path) {
                 let audit = MachOAuditor.auditAppBundle(at: dir)
                 let configs = findKnownConfigs(in: dir)
-                let inferred = inferProfile(from: configs, fallbackName: dir.lastPathComponent)
+                let inferred = inferProfile(from: configs, fallbackName: bottleTitle(for: dir))
                 results.append(DiscoveredGame(
                     id: "cx-\(dir.path)",
-                    title: inferred.title,
+                    title: inferred.profileID == nil ? bottleTitle(for: dir, fallback: inferred.title) : inferred.title,
                     profileID: inferred.profileID,
                     sourceKind: .crossOverBottle,
                     rootPath: dir.path,
@@ -121,16 +151,16 @@ public enum LibraryScanner {
                     isHadronInprocSync: false,
                     os28Readiness: audit.readiness
                 ))
-                consumedRoots.insert(dir.path)
+                consumedRoots.insert(dir.resolvingSymlinksInPath().standardizedFileURL.path)
             } else if fm.fileExists(atPath: sysReg.path) && fm.fileExists(atPath: driveC.path) {
                 let configs = findKnownConfigs(in: dir)
-                let inferred = inferProfile(from: configs, fallbackName: dir.lastPathComponent)
+                let inferred = inferProfile(from: configs, fallbackName: bottleTitle(for: dir))
                 let isHadron = dir.path.lowercased().contains("hadron")
                     || dir.path.lowercased().contains("kingdom come")
                     || fm.fileExists(atPath: dir.appending(path: "drive_c/KCD").path)
                 results.append(DiscoveredGame(
                     id: "prefix-\(dir.path)",
-                    title: inferred.title,
+                    title: inferred.profileID == nil ? bottleTitle(for: dir, fallback: inferred.title) : inferred.title,
                     profileID: inferred.profileID,
                     sourceKind: .standalonePrefix,
                     rootPath: dir.path,
@@ -141,25 +171,32 @@ public enum LibraryScanner {
                     isHadronInprocSync: isHadron,
                     os28Readiness: isHadron ? .os28ReadyARM64EC : .unknown
                 ))
-                consumedRoots.insert(dir.path)
+                consumedRoots.insert(dir.resolvingSymlinksInPath().standardizedFileURL.path)
             }
         }
 
-        // 2. Scan for native Mac game config signatures (BG3, Cyberpunk 2077, No Man's Sky)
+        // 2. Scan for native Mac game config signatures, including readable settings outside the five curated profiles.
         let nativeConfigs = findKnownConfigs(in: resolvedRoot)
+        var groupedNative: [String: [URL]] = [:]
         for cfg in nativeConfigs {
-            // Skip configs already claimed by a Wine prefix/bottle
-            if consumedRoots.contains(where: { cfg.path.hasPrefix($0 + "/") }) { continue }
+            let cfgPath = cfg.resolvingSymlinksInPath().standardizedFileURL.path
+            if consumedRoots.contains(where: { cfgPath == $0 || cfgPath.hasPrefix($0 + "/") }) { continue }
             let inferred = inferProfile(from: [cfg], fallbackName: cfg.deletingLastPathComponent().lastPathComponent)
-            let isMAS = isMASContainerPath(cfg.path)
-            let gameRoot = cfg.deletingLastPathComponent().path
+            let groupKey = inferred.profileID ?? cfg.deletingLastPathComponent().path
+            groupedNative[groupKey, default: []].append(cfg)
+        }
+        for (_, configs) in groupedNative {
+            guard let first = configs.first else { continue }
+            let inferred = inferProfile(from: configs, fallbackName: GameCatalog.titleFromSettingsPath(first.path))
+            let isMAS = configs.contains { isMASContainerPath($0.path) }
+            let gameRoot = first.deletingLastPathComponent().path
             results.append(DiscoveredGame(
-                id: "native-\(cfg.path)",
+                id: "native-\(inferred.profileID ?? gameRoot)",
                 title: inferred.title,
                 profileID: inferred.profileID,
                 sourceKind: isMAS ? .masContainer : .nativeMac,
                 rootPath: gameRoot,
-                configPaths: [cfg.path],
+                configPaths: configs.map(\.path).sorted(),
                 isWritable: !isMAS,
                 readOnlyReason: isMAS ? "Mac App Store container — read-only hardware-advised." : nil,
                 os28Readiness: .os28ReadyNative
@@ -169,7 +206,10 @@ public enum LibraryScanner {
         return results
     }
 
-    private static func directAndChildDirectories(at root: URL, maxDepth: Int) -> [URL] {
+    /// Prefix folders can sit several levels below Application Support, a Wine home, or a mounted volume.
+    public static let maxPrefixSearchDepth = 8
+
+    private static func prefixSearchDirectories(at root: URL, maxDepth: Int) -> [URL] {
         var dirs: [URL] = [root]
         func walk(_ current: URL, depth: Int) {
             guard depth < maxDepth else { return }
@@ -180,24 +220,58 @@ public enum LibraryScanner {
             ) else { return }
             for item in items {
                 guard (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                if shouldSkipPrefixWalkDirectory(item) { continue }
                 dirs.append(item)
-                if item.pathExtension.lowercased() != "app" {
-                    walk(item, depth: depth + 1)
-                }
+                if item.pathExtension.lowercased() == "app" { continue }
+                if isWinePrefixDirectory(item) { continue }
+                walk(item, depth: depth + 1)
             }
         }
         walk(root, depth: 0)
         return dirs
     }
 
-    private static let knownConfigFilenames: Set<String> = [
-        "system.xml",
-        "attributes.xml",
-        "user.cfg",
-        "graphicsettings.lsx",
-        "usersettings.json",
-        "tkgraphicssettings.mxml",
-    ]
+    private static func isWinePrefixDirectory(_ dir: URL) -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: dir.appending(path: "cxbottle.conf").path) { return true }
+        return fm.fileExists(atPath: dir.appending(path: "system.reg").path)
+            && fm.fileExists(atPath: dir.appending(path: "drive_c").path)
+    }
+
+    private static func shouldSkipPrefixWalkDirectory(_ url: URL) -> Bool {
+        let name = url.lastPathComponent.lowercased()
+        if ["drive_c", "dosdevices", "caches", "logs", "steam", "steamlibrary"].contains(name) {
+            return true
+        }
+        if name.hasPrefix("com.apple.") { return true }
+        return LibraryRootStore.isSkippedVolumeName(url.lastPathComponent)
+    }
+
+    private static func bottleTitle(for dir: URL, fallback: String? = nil) -> String {
+        let leaf = fallback ?? dir.lastPathComponent
+        if !isGenericBottleFolderName(leaf) { return leaf }
+        var current = dir
+        for _ in 0..<6 {
+            current = current.deletingLastPathComponent()
+            let name = current.lastPathComponent
+            if name.isEmpty || name == "/" { break }
+            if !isGenericBottleFolderName(name) { return name }
+        }
+        return leaf
+    }
+
+    private static func isGenericBottleFolderName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if ["prefix", "pfx", "bottle", "bottles", "wine", "gptk", "gptk4", "arm64", "501"].contains(lower) {
+            return true
+        }
+        if lower.hasPrefix("arm64-") || lower.hasPrefix("gptk") { return true }
+        if lower.contains("preserved test profile") { return true }
+        if lower.range(of: #"^\d+$"#, options: .regularExpression) != nil { return true }
+        return false
+    }
+
+    private static let knownConfigFilenames: Set<String> = GameSettingsLocator.recognizedFilenames
 
     /// Config files live a handful of folders below a library root. Do not walk whole `.app` trees.
     public static let maxConfigSearchDepth = 12
@@ -216,7 +290,8 @@ public enum LibraryScanner {
                 continue
             }
             let name = fileURL.lastPathComponent.lowercased()
-            guard knownConfigFilenames.contains(name) else { continue }
+            if GameCatalog.shouldSkipSettingsPath(fileURL.path) { continue }
+            guard knownConfigFilenames.contains(name) || GameSettingsLocator.isRecognizedSettingsFile(fileURL) else { continue }
             // Avoid grabbing unrelated system.xml files outside Rockstar/RDR2 or test fixtures
             if name == "system.xml" {
                 let pathLower = fileURL.path.lowercased()
@@ -244,7 +319,7 @@ public enum LibraryScanner {
                 return ("bg3-mac", "Baldur's Gate 3 (Mac)")
             }
             if name == "usersettings.json" && (full.contains("cyberpunk") || full.contains("cd projekt")) {
-                return ("cp2077-mac", "Cyberpunk 2077 (Mac)")
+                return ("cyberpunk-mac", "Cyberpunk 2077 (Mac)")
             }
             if name == "tkgraphicssettings.mxml" {
                 return ("nms-mac", "No Man's Sky (Mac)")

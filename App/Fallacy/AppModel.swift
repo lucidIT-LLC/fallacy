@@ -11,6 +11,7 @@ enum HUDDestination: String, CaseIterable, Identifiable, Hashable {
     case snapshots
     case wasHoss
     case connectChat
+    case chatTune
 
     var id: String { rawValue }
 
@@ -23,6 +24,7 @@ enum HUDDestination: String, CaseIterable, Identifiable, Hashable {
         case .snapshots: "Snapshots"
         case .wasHoss: "Was & HOSS"
         case .connectChat: "Connect Chat"
+        case .chatTune: "Tune Chat"
         }
     }
 
@@ -34,7 +36,8 @@ enum HUDDestination: String, CaseIterable, Identifiable, Hashable {
         case .controllers: "Paired GameController & passive HID inspection with DualSense winebus & bottle hygiene."
         case .snapshots: "Atomic SHA-256 backup vault and single-click config rollback history."
         case .wasHoss: "Was on-device Apple Intelligence descriptions, HOSS packet export & fallacy-cli boundary."
-        case .connectChat: "Connect Claude, Claude Code, Codex, Cursor, or Grok to Fallacy’s 8-tool --mcp bridge."
+        case .connectChat: "Connect Claude, Claude Code, Codex, Cursor, or Grok to Fallacy’s local --mcp bridge."
+        case .chatTune: "Ask Apple Intelligence to propose settings changes for any installed game, then approve before writing."
         }
     }
 
@@ -47,6 +50,7 @@ enum HUDDestination: String, CaseIterable, Identifiable, Hashable {
         case .snapshots: "clock.arrow.circlepath"
         case .wasHoss: "terminal"
         case .connectChat: "link"
+        case .chatTune: "bubble.left.and.bubble.right"
         }
     }
 
@@ -59,6 +63,7 @@ enum HUDDestination: String, CaseIterable, Identifiable, Hashable {
         case .snapshots: "5"
         case .wasHoss: "6"
         case .connectChat: "7"
+        case .chatTune: "8"
         }
     }
 
@@ -81,6 +86,7 @@ final class AppModel {
     let bookmarks = LibraryRootStore()
     let backupStore = BackupStore()
     let wasTriageEngine = WasTriageEngine()
+    let chatTuningEngine = ChatTuningEngine()
 
     var selection: HUDDestination = .hud
     var hoveredDestination: HUDDestination?
@@ -152,6 +158,8 @@ final class AppModel {
                 self.drawerTab = .wasTriage
             case "connect", "mcp":
                 self.selection = .connectChat
+            case "chat", "tune-chat", "chattune":
+                self.selection = .chatTune
             default: self.selection = .hud
             }
         } else if isDemoScreenshotMode {
@@ -179,7 +187,7 @@ final class AppModel {
         }
         log(
             source: "MCP",
-            message: "Single-binary stdio bridge ready (`--mcp`: 8 typed tools, zero shell).",
+            message: "Single-binary stdio bridge ready (`--mcp`: typed tools, zero shell).",
             tone: .ready
         )
 
@@ -396,6 +404,7 @@ final class AppModel {
             result.os28Summary(selfBundleStatus: selfAuditReport.readiness)
         )
         isLibraryScanInFlight = false
+        refreshChatSettings()
         log(
             source: "LIBRARY",
             message: "Library scan finished · \(result.games.count) game(s), \(result.audits.count) audited bundle(s).",
@@ -515,8 +524,10 @@ final class AppModel {
             return snapshot.controllers.isEmpty ? "0 paired" : "\(snapshot.controllers.count) paired"
         case .wasHoss:
             return isAppleIntelligenceAvailable ? "Apple AI Ready" : appleIntelligenceStatus.chipLabel
+        case .chatTune:
+            return isAppleIntelligenceAvailable ? "Apple AI Ready" : nil
         case .connectChat:
-            return "8 MCP Tools"
+            return "\(MCPServer.tools.count) MCP Tools"
         default:
             return nil
         }
@@ -622,6 +633,281 @@ final class AppModel {
             log(source: "HOSS", message: "Exported read-only HOSS packet to \(url.lastPathComponent) for out-of-MAS fallacy-cli handoff.", tone: .ready)
         } catch {
             log(source: "HOSS", message: "HOSS packet export failed: \(error.localizedDescription)", tone: .blocked)
+        }
+    }
+
+    // MARK: - Chat-driven tuning (Apple Intelligence only)
+
+    var chatMessages: [WasTriageMessage] = []
+    var chatInputDraft: String = ""
+    var isChatThinking: Bool = false
+    var selectedChatGameID: String?
+    var selectedChatSettingsPath: String?
+    var locatedChatSettings: [LocatedGameSettings] = []
+    var pendingChatProposal: ChatTuningProposal?
+    private var pendingChatProposalPath: String?
+    private var pendingChatProposalGameID: String?
+    var lastChatSnapshotID: String?
+    var chatNeedsSettingsFile: Bool = false
+    var chatUnavailableReason: String?
+    var userPointedChatSettingsPath: String?
+    var chatConversationByGameID: [String: [ChatTuningTurn]] = [:]
+    var chatMessagesByGameID: [String: [WasTriageMessage]] = [:]
+    var selectedChatSettingsChoices: [LocatedGameSettings] = []
+
+    var selectedChatGame: DiscoveredGame? {
+        if let selectedChatGameID {
+            return discoveredGames.first(where: { $0.id == selectedChatGameID })
+        }
+        return discoveredGames.first
+    }
+
+    func refreshChatSettings() {
+        locatedChatSettings = GameSettingsLocator.locate(roots: bookmarks, discoveredGames: discoveredGames)
+        if selectedChatGameID == nil {
+            selectedChatGameID = discoveredGames.first?.id
+        }
+        let game = selectedChatGame
+        if let pointed = userPointedChatSettingsPath, FileManager.default.fileExists(atPath: pointed) {
+            let inspected = GameSettingsLocator.inspect(
+                path: pointed,
+                gameTitle: game?.title ?? URL(fileURLWithPath: pointed).deletingLastPathComponent().lastPathComponent,
+                writableHint: true
+            )
+            if !locatedChatSettings.contains(where: { $0.path == pointed }) {
+                locatedChatSettings.append(inspected)
+            }
+            selectedChatSettingsPath = pointed
+            selectedChatSettingsChoices = game.map { GameSettingsLocator.rankedSettingsFiles(for: $0) } ?? [inspected]
+            if !selectedChatSettingsChoices.contains(where: { $0.path == pointed }) {
+                selectedChatSettingsChoices.append(inspected)
+            }
+            chatUnavailableReason = inspected.unavailableReason
+            chatNeedsSettingsFile = inspected.unavailableReason != nil
+            pendingChatProposal = nil
+            pendingChatProposalPath = nil
+            pendingChatProposalGameID = nil
+            return
+        }
+        let matches: [LocatedGameSettings]
+        if let game {
+            matches = GameSettingsLocator.rankedSettingsFiles(for: game)
+        } else {
+            matches = locatedChatSettings
+        }
+        selectedChatSettingsChoices = matches
+        if selectedChatSettingsPath == nil || !(matches.contains(where: { $0.path == selectedChatSettingsPath })) {
+            selectedChatSettingsPath = game.flatMap { GameSettingsLocator.preferredSettingsPath(for: $0) }
+                ?? matches.first(where: { $0.unavailableReason == nil })?.path
+                ?? matches.first?.path
+        }
+        let chosen = matches.first(where: { $0.path == selectedChatSettingsPath })
+            ?? locatedChatSettings.first(where: { $0.path == selectedChatSettingsPath })
+        chatUnavailableReason = chosen?.unavailableReason
+        let hasReadable = matches.contains(where: { $0.unavailableReason == nil })
+        chatNeedsSettingsFile = !hasReadable || chosen?.unavailableReason != nil
+        pendingChatProposal = nil
+        pendingChatProposalPath = nil
+        pendingChatProposalGameID = nil
+    }
+
+    func selectChatGame(_ id: String) {
+        if let current = selectedChatGameID {
+            chatMessagesByGameID[current] = chatMessages
+        }
+        selectedChatGameID = id
+        selectedChatSettingsPath = nil
+        userPointedChatSettingsPath = nil
+        pendingChatProposal = nil
+        pendingChatProposalPath = nil
+        pendingChatProposalGameID = nil
+        chatMessages = chatMessagesByGameID[id] ?? []
+        refreshChatSettings()
+    }
+
+    func selectChatSettingsFile(_ path: String) {
+        selectedChatSettingsPath = path
+        pendingChatProposal = nil
+        pendingChatProposalPath = nil
+        pendingChatProposalGameID = nil
+        refreshChatSettings()
+        selectedChatSettingsPath = path
+    }
+
+    func addMissingChatGame() {
+        let panel = NSOpenPanel()
+        panel.title = "Add a Game"
+        panel.message = "Pick the game app or the folder that holds its settings."
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let folder = url.pathExtension.lowercased() == "app" ? url : (url.hasDirectoryPath ? url : url.deletingLastPathComponent())
+            try bookmarks.add(folder)
+            refreshBookmarkedAudits()
+            let title = url.pathExtension.lowercased() == "app" ? url.deletingPathExtension().lastPathComponent : folder.lastPathComponent
+            if let added = discoveredGames.first(where: { GameCatalog.normalizedTitle($0.title) == GameCatalog.normalizedTitle(title) }) {
+                selectChatGame(added.id)
+            }
+            log(source: "CHAT", message: "Added \(title).", tone: .ready)
+        } catch {
+            log(source: "CHAT", message: "Could not add that game: \(error.localizedDescription)", tone: .blocked)
+        }
+    }
+
+    func pointAtChatSettingsFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose a Game Settings File"
+        panel.message = "Fallacy could not find a readable settings file for this game. Pick the text settings file the game actually uses."
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try bookmarks.add(url.deletingLastPathComponent())
+            userPointedChatSettingsPath = url.path
+            selectedChatSettingsPath = url.path
+            refreshBookmarkedAudits()
+            refreshChatSettings()
+            log(source: "CHAT", message: "Using settings file \(url.lastPathComponent).", tone: .ready)
+        } catch {
+            log(source: "CHAT", message: "Could not use that file: \(error.localizedDescription)", tone: .blocked)
+        }
+    }
+
+    func sendChatTuningRequest(_ override: String? = nil) async {
+        refreshAppleIntelligenceAvailability()
+        guard isAppleIntelligenceAvailable else { return }
+        let q = (override ?? chatInputDraft).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, !isChatThinking else { return }
+        if override == nil { chatInputDraft = "" }
+
+        chatMessages.append(WasTriageMessage(role: .user, text: q))
+        isChatThinking = true
+        defer { isChatThinking = false }
+
+        guard let path = selectedChatSettingsPath else {
+            chatNeedsSettingsFile = true
+            chatMessages.append(WasTriageMessage(role: .notice, text: "Point Fallacy at this game's settings file first."))
+            return
+        }
+
+        let requestGameID = selectedChatGame?.id ?? "settings"
+        let requestPath = path
+        do {
+            let document = try GameSettingsCodec.load(from: URL(fileURLWithPath: requestPath))
+            if !document.isReadable {
+                let reason = document.unavailableReason ?? "These settings are binary or encrypted."
+                chatUnavailableReason = reason
+                chatMessages.append(WasTriageMessage(role: .notice, text: reason))
+                return
+            }
+            let profile = selectedChatGame?.profileID.flatMap { id in profiles.first(where: { $0.id == id }) }
+            let gameID = requestGameID
+            let others = selectedChatSettingsChoices
+                .filter { $0.path != path && $0.unavailableReason == nil }
+                .prefix(3)
+                .compactMap { try? GameSettingsCodec.load(from: URL(fileURLWithPath: $0.path)) }
+            let proposal = try await chatTuningEngine.propose(
+                request: q,
+                document: document,
+                snapshot: snapshot,
+                profile: profile,
+                conversation: chatConversationByGameID[gameID] ?? [],
+                otherDocuments: others
+            )
+            guard selectedChatGameID == requestGameID || (selectedChatGameID == nil && requestGameID == "settings"),
+                  selectedChatSettingsPath == requestPath else {
+                chatMessages.append(WasTriageMessage(role: .notice, text: "That proposal was for a different game or settings file, so Fallacy left it unapplied."))
+                return
+            }
+            pendingChatProposal = proposal
+            pendingChatProposalPath = requestPath
+            pendingChatProposalGameID = requestGameID
+            var turns = chatConversationByGameID[gameID] ?? []
+            turns.append(ChatTuningTurn(
+                request: q,
+                summary: proposal.summary,
+                changes: proposal.changes.map { "\($0.key) \($0.fromValue)->\($0.toValue)" }
+            ))
+            chatConversationByGameID[gameID] = Array(turns.suffix(4))
+            var reply = proposal.summary
+            if proposal.changes.isEmpty {
+                reply += " No recognized settings would change."
+            } else {
+                reply += "\n" + proposal.changes.map(\.plainLanguage).joined(separator: "\n")
+            }
+            if !proposal.rejected.isEmpty {
+                reply += "\nLeft alone: " + proposal.rejected.map(\.message).joined(separator: " ")
+            }
+            chatMessages.append(WasTriageMessage(role: .was, text: reply, backend: .appleFoundationModels))
+        } catch ChatTuningError.unavailable {
+            refreshAppleIntelligenceAvailability()
+        } catch {
+            chatMessages.append(WasTriageMessage(role: .notice, text: "Apple Intelligence could not propose a change. Ask again to retry."))
+            if override == nil { chatInputDraft = q }
+            log(source: "CHAT", message: error.localizedDescription, tone: .warn)
+        }
+    }
+
+    func approvePendingChatProposal() {
+        guard let proposal = pendingChatProposal, !proposal.changes.isEmpty else { return }
+        guard let path = pendingChatProposalPath ?? selectedChatSettingsPath else { return }
+        guard pendingChatProposalGameID == nil || pendingChatProposalGameID == (selectedChatGame?.id ?? "settings"),
+              path == selectedChatSettingsPath else {
+            pendingChatProposal = nil
+            pendingChatProposalPath = nil
+            pendingChatProposalGameID = nil
+            chatMessages.append(WasTriageMessage(role: .notice, text: "That proposal no longer matches the selected game or settings file."))
+            return
+        }
+        do {
+            let document = try GameSettingsCodec.load(from: URL(fileURLWithPath: path))
+            let updates = Dictionary(proposal.changes.map { ($0.key, $0.toValue) }, uniquingKeysWith: { first, _ in first })
+            let game = selectedChatGame
+            let profile = game?.profileID.flatMap { id in profiles.first(where: { $0.id == id }) }
+            let result = try GameSettingsApplier.apply(
+                document: document,
+                updates: updates,
+                gameID: profile?.id ?? BackupStore.pathSafeID(game?.id ?? "settings"),
+                gameTitle: game?.title ?? document.url.deletingLastPathComponent().lastPathComponent,
+                backupStore: backupStore,
+                bookmarks: bookmarks,
+                profile: profile,
+                unifiedMemoryGB: snapshot.silicon.unifiedMemoryGB,
+                reason: "Approved chat tuning"
+            )
+            lastChatSnapshotID = result.snapshot.id
+            pendingChatProposal = nil
+            pendingChatProposalPath = nil
+            pendingChatProposalGameID = nil
+            snapshots = backupStore.listSnapshots()
+            chatMessages.append(WasTriageMessage(role: .was, text: "Saved. You can undo this from Snapshots or with Undo.", backend: .appleFoundationModels))
+            log(source: "CHAT", message: "Applied \(result.changes.count) approved setting(s) with backup \(result.snapshot.id).", tone: .ready)
+        } catch {
+            log(source: "CHAT", message: "Apply blocked: \(error.localizedDescription)", tone: .blocked)
+            chatMessages.append(WasTriageMessage(role: .notice, text: error.localizedDescription))
+        }
+    }
+
+    func dismissPendingChatProposal() {
+        pendingChatProposal = nil
+        pendingChatProposalPath = nil
+        pendingChatProposalGameID = nil
+        chatMessages.append(WasTriageMessage(role: .notice, text: "No settings were changed."))
+    }
+
+    func undoLastChatApply() {
+        guard let snapID = lastChatSnapshotID ?? snapshots.first?.id else { return }
+        do {
+            let receipt = try backupStore.rollback(snapshotID: snapID, bookmarks: bookmarks)
+            snapshots = backupStore.listSnapshots()
+            lastChatSnapshotID = nil
+            log(source: "CHAT", message: "Undid last chat change (\(receipt.verifiedSHA256Matches) file(s) restored).", tone: .ready)
+            chatMessages.append(WasTriageMessage(role: .was, text: "Restored the previous settings file."))
+        } catch {
+            log(source: "CHAT", message: "Undo failed: \(error.localizedDescription)", tone: .blocked)
         }
     }
 

@@ -52,6 +52,8 @@ struct ContentView: View {
             WasAndHossView()
         case .connectChat:
             ConnectChatPanel()
+        case .chatTune:
+            ChatTuningView()
         }
     }
 }

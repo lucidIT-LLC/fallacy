@@ -74,7 +74,13 @@ public enum DemoFixtures {
             silicon: silicon,
             displays: [display],
             controllers: [controller],
-            os28Summary: summary
+            os28Summary: summary,
+            machineState: MachineStateTelemetry(
+                thermalState: "nominal",
+                isLowPowerModeEnabled: false,
+                powerSource: "AC Power",
+                headroom: .ample
+            )
         )
     }
 

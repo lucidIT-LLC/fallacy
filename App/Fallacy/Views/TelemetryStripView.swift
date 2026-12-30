@@ -17,7 +17,7 @@ struct TelemetryStripView: View {
                 icon: "cpu",
                 tone: .accent,
                 primary: silicon.compactChipLabel.uppercased(),
-                secondary: "\(silicon.coreTopologyLabel) \u{00B7} \(silicon.unifiedMemoryGB) GB \u{00B7} \(silicon.metalTier)"
+                secondary: "\(silicon.coreTopologyLabel) \u{00B7} \(silicon.unifiedMemoryGB) GB \u{00B7} \(silicon.metalTier) \u{00B7} \(model.snapshot.machineState.compactLabel)"
             ) {
                 model.selection = .wasHoss
             }

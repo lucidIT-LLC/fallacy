@@ -19,6 +19,9 @@ struct FallacyKitTests {
             #expect(primary.pixelHeight > 0)
             #expect(primary.activeRefreshHz >= 24.0)
         }
+        #expect(["nominal", "fair", "serious", "critical", "unknown"].contains(snapshot.machineState.thermalState))
+        #expect(!snapshot.machineState.powerSource.isEmpty)
+        #expect(snapshot.machineState.headroom == .ample || snapshot.machineState.headroom == .balanced || snapshot.machineState.headroom == .constrained)
     }
 
     @Test("MachOAuditor classifies arm64, x86_64, universal FAT, and non-Mach-O headers")
@@ -47,7 +50,7 @@ struct FallacyKitTests {
         #expect(MachOAuditor.inspectHeaderData(Data("hello world".utf8)) == .notMachO)
     }
 
-    @Test("MCPServer handles initialize, ping, tools/list (8 tools), and live hardware_snapshot")
+    @Test("MCPServer handles initialize, ping, tools/list, and live hardware_snapshot")
     func mcpServerProtocolAndHardwareSnapshot() async throws {
         let server = MCPServer(version: "0.1.0-test")
 
@@ -76,6 +79,10 @@ struct FallacyKitTests {
             "profile_apply",
             "backup_list",
             "backup_rollback",
+            "settings_locate",
+            "settings_read",
+            "settings_preview",
+            "settings_apply",
         ]))
 
         let callReply = try #require(await server.handle(

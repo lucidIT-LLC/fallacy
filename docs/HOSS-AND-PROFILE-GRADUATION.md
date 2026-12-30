@@ -9,8 +9,8 @@ Fallacy.app edits game configs and Wine registry keys. It does not run a shell, 
 | Live Apple Silicon, Metal, IOKit EDID, and controller telemetry | `Fallacy.app` |
 | Pure-Swift Mach-O OS28 audit | `Fallacy.app` |
 | Typed config/registry patching and SHA-256 rollback | `Fallacy.app` |
-| 8-tool `--mcp` stdio server | `Fallacy.app --mcp` |
-| On-device Apple Intelligence descriptions | `Fallacy.app`, only when Apple Intelligence is available |
+| Typed `--mcp` stdio server, including any-game settings tools | `Fallacy.app --mcp` |
+| On-device Apple Intelligence descriptions and Tune Chat | `Fallacy.app`, only when Apple Intelligence is available |
 
 ## What this app does not do
 
