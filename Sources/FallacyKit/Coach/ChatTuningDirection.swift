@@ -80,7 +80,8 @@ public enum ChatTuningDirection {
         document: GameSettingsDocument,
         request: String,
         conversation: [ChatTuningTurn],
-        preferredKeys: [String] = []
+        preferredKeys: [String] = [],
+        headroom: MachineHeadroom = .balanced
     ) -> [String: String] {
         let goal = goal(for: request, conversation: conversation)
         switch goal {
@@ -94,9 +95,61 @@ public enum ChatTuningDirection {
             return goalUpdates(
                 document: document,
                 improveLooks: goal == .lookBetter,
-                preferredKeys: preferredKeys
+                preferredKeys: preferredKeys,
+                largerStep: usesLargerStep(goal: goal, headroom: headroom)
             )
         }
+    }
+
+    public static func usesLargerStep(goal: Goal, headroom: MachineHeadroom) -> Bool {
+        switch (goal, headroom) {
+        case (.lookBetter, .ample), (.runSmoother, .constrained), (.runSmoother, .ample):
+            return true
+        case (.lookBetter, .constrained), (.lookBetter, .balanced), (.runSmoother, .balanced),
+             (.followUpLess, _), (.followUpMore, _), (.unspecified, _):
+            return false
+        }
+    }
+
+    public static func capabilityAdjustedValue(
+        entry: GameSettingsEntry,
+        proposed: String,
+        request: String,
+        conversation: [ChatTuningTurn],
+        snapshot: HardwareSnapshot
+    ) -> String {
+        let goal = goal(for: request, conversation: conversation)
+        let headroom = snapshot.machineState.headroom
+        if goal == .lookBetter, headroom == .ample {
+            return widenedValue(entry: entry, proposed: proposed, improveLooks: true)
+        }
+        if goal == .runSmoother, headroom == .constrained {
+            return widenedValue(entry: entry, proposed: proposed, improveLooks: false)
+        }
+        if goal == .lookBetter, headroom == .ample, let display = snapshot.primaryDisplay {
+            let key = entry.key.lowercased()
+            if key.contains("fps"), let current = Int(entry.value), let proposedFPS = Int(proposed) {
+                let refresh = display.refreshRateInt
+                if current > 0, current < refresh, proposedFPS <= current {
+                    return String(refresh)
+                }
+            }
+        }
+        return proposed
+    }
+
+    private static func widenedValue(entry: GameSettingsEntry, proposed: String, improveLooks: Bool) -> String {
+        guard let current = Int(entry.value), let next = Int(proposed) else { return proposed }
+        let delta = next - current
+        guard abs(delta) == 1 else { return proposed }
+        let further = current + (delta > 0 ? 2 : -2)
+        guard let range = hintedRange(entry) else { return proposed }
+        if Double(further) < range.min || Double(further) > range.max { return proposed }
+        let candidate = String(further)
+        if rejection(entry: entry, proposed: candidate, request: improveLooks ? "make it look better" : "make this run smoother", conversation: []) != nil {
+            return proposed
+        }
+        return candidate
     }
 
     public static func canStillMove(
@@ -216,11 +269,12 @@ public enum ChatTuningDirection {
     private static func goalUpdates(
         document: GameSettingsDocument,
         improveLooks: Bool,
-        preferredKeys: [String]
+        preferredKeys: [String],
+        largerStep: Bool
     ) -> [String: String] {
         let preferred = Set(preferredKeys.map { $0.lowercased() })
         let ranked = recoverableEntries(document).compactMap { entry -> (GameSettingsEntry, String, Int)? in
-            guard let stepped = steppedValue(entry: entry, improveLooks: improveLooks, largerStep: !improveLooks) else {
+            guard let stepped = steppedValue(entry: entry, improveLooks: improveLooks, largerStep: largerStep) else {
                 return nil
             }
             var score = 0
@@ -328,8 +382,8 @@ public enum ChatTuningDirection {
                 if nextBool == current { return nil }
                 return String(nextBool)
             }
-            let span = largerStep && raiseNumber && current == 0 && (rangeMax ?? 0) >= 2 ? 2 : 1
-            let signed = raiseNumber ? span : -1
+            let span = largerStep && (rangeMax ?? 0) >= 2 ? 2 : 1
+            let signed = raiseNumber ? span : -span
             var next = current + signed
             if let range = hintedRange(entry) {
                 next = min(max(next, Int(range.min)), Int(range.max))
@@ -569,13 +623,20 @@ public enum ChatTuningDirection {
     }
 
     private static func qualityRank(_ value: String) -> Int? {
-        switch value.lowercased() {
-        case "off", "lowest", "low", "ultralow": return 0
+        let lowered = value.lowercased()
+        switch lowered {
+        case "off", "lowest", "low", "ultralow", "disabled", "none": return 0
         case "medium", "normal", "med": return 1
         case "high": return 2
         case "veryhigh", "very high", "ultra", "ultrahigh", "very_high": return 3
         case "extreme", "cinematic", "cinematic_ultra_pc": return 4
-        default: return nil
+        default:
+            if lowered.contains("ultra") || lowered.contains("cinematic") { return 4 }
+            if lowered.contains("very high") || lowered.contains("veryhigh") { return 3 }
+            if lowered.contains("high") { return 2 }
+            if lowered.contains("medium") { return 1 }
+            if lowered.contains("low") { return 0 }
+            return nil
         }
     }
 

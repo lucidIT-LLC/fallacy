@@ -19,6 +19,9 @@ struct FallacyKitTests {
             #expect(primary.pixelHeight > 0)
             #expect(primary.activeRefreshHz >= 24.0)
         }
+        #expect(["nominal", "fair", "serious", "critical", "unknown"].contains(snapshot.machineState.thermalState))
+        #expect(!snapshot.machineState.powerSource.isEmpty)
+        #expect(snapshot.machineState.headroom == .ample || snapshot.machineState.headroom == .balanced || snapshot.machineState.headroom == .constrained)
     }
 
     @Test("MachOAuditor classifies arm64, x86_64, universal FAT, and non-Mach-O headers")

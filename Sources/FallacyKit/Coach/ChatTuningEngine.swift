@@ -82,6 +82,7 @@ public struct ChatTuningEngine: Sendable {
     You tune Mac game settings. Players often ask for a goal, such as "make this run smoother" or "make it look better", not only a literal setting name.
     For a smoother goal, prefer safer performance changes: cap a high frame rate, turn on vsync if that helps, and lower expensive graphics options that already exist.
     For a better-looking goal, raise existing quality options a step without inventing keys.
+    Read MACHINE HEADROOM. If it is ample, a better-looking goal may open quality further and use the display refresh. If it is constrained, a smoother goal should back expensive settings off further.
     Read each setting's comment. If the comment says lower numbers are higher quality, a better-looking goal lowers that number and a smoother goal raises it.
     If the player follows up with "a bit less" or "a bit more", adjust the previous proposal in that direction.
     Propose changes only to keys listed in RECOGNIZED SETTINGS. Leave every other key alone.
@@ -125,7 +126,8 @@ public struct ChatTuningEngine: Sendable {
             profile: profile,
             unifiedMemoryGB: snapshot.silicon.unifiedMemoryGB,
             request: request,
-            conversation: conversation
+            conversation: conversation,
+            snapshot: snapshot
         )
         let goal = ChatTuningDirection.goal(for: request, conversation: conversation)
         if proposal.changes.isEmpty,
@@ -139,7 +141,8 @@ public struct ChatTuningEngine: Sendable {
                 profile: profile,
                 unifiedMemoryGB: snapshot.silicon.unifiedMemoryGB,
                 request: request,
-                conversation: conversation
+                conversation: conversation,
+                snapshot: snapshot
             )
         }
         return proposal
@@ -151,7 +154,8 @@ public struct ChatTuningEngine: Sendable {
         profile: GameTuningProfile?,
         unifiedMemoryGB: Int,
         request: String = "",
-        conversation: [ChatTuningTurn] = []
+        conversation: [ChatTuningTurn] = [],
+        snapshot: HardwareSnapshot = DemoFixtures.hardwareSnapshot()
     ) -> ChatTuningProposal {
         var updates: [String: String] = [:]
         var raw: [String] = []
@@ -171,6 +175,15 @@ public struct ChatTuningEngine: Sendable {
                 if cleaned.isEmpty { continue }
                 if let entry, ChatTuningDirection.goal(for: request, conversation: conversation) == .runSmoother {
                     cleaned = ChatTuningDirection.expandedSmootherValue(entry: entry, proposed: cleaned)
+                }
+                if let entry {
+                    cleaned = ChatTuningDirection.capabilityAdjustedValue(
+                        entry: entry,
+                        proposed: cleaned,
+                        request: request,
+                        conversation: conversation,
+                        snapshot: snapshot
+                    )
                 }
                 if let entry, let issue = ChatTuningDirection.rejection(
                     entry: entry,
@@ -198,7 +211,8 @@ public struct ChatTuningEngine: Sendable {
                 document: document,
                 request: request,
                 conversation: conversation,
-                preferredKeys: preferred
+                preferredKeys: preferred,
+                headroom: snapshot.machineState.headroom
             )
             if !recoveredUpdates.isEmpty {
                 let recoveredReport = GameSettingsValidator.validate(

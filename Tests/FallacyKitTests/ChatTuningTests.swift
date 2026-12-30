@@ -224,6 +224,23 @@ struct ChatTuningTests {
         #expect(lookBetter.rejected.contains(where: { $0.code == "GOAL_DIRECTION" }))
         #expect(lookBetter.summary.contains("Nothing useful can change"))
 
+        let ssao = tmp.appending(path: "ssao.ini")
+        try """
+        SSAOTechnique = "GTAO Ultra Quality" //  Disabled, HEMIAO, GTAO Low Quality, GTAO Medium Quality, GTAO High Quality, or GTAO Ultra Quality
+        """.write(to: ssao, atomically: true, encoding: .utf8)
+        let ssaoDocument = try GameSettingsCodec.load(from: ssao)
+        let ssaoLook = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Lower SSAO.",
+                changes: [ChatTuningModelChange(key: "SSAOTechnique", value: "GTAO High Quality", reason: "looks")]
+            ),
+            document: ssaoDocument,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "make it look better"
+        )
+        #expect(!ssaoLook.changes.contains(where: { $0.key == "SSAOTechnique" && $0.toValue.contains("High") }))
+
         let smoother = ChatTuningEngine.validatedProposal(
             model: ChatTuningModelProposal(
                 summary: "Cap the frame rate.",
@@ -423,6 +440,77 @@ struct ChatTuningTests {
         #expect(!followUp.changes.contains(where: { $0.key == "TextureQuality" && $0.toValue == "2" }))
         #expect(!followUp.summary.contains("no previous change"))
         #expect(!followUp.summary.contains("Nothing useful can change"))
+    }
+
+    @Test("Ample Macs open look-better further, and constrained Macs back smoother off further")
+    func proposalsFollowMachineHeadroom() throws {
+        let tmp = try makeTempDir("headroom")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let url = tmp.appending(path: "config.ini")
+        try """
+        ScreenMSAA = "0" // 0 to 8
+        mat_hdr_level = "1" // 0 to 3
+        """.write(to: url, atomically: true, encoding: .utf8)
+        let document = try GameSettingsCodec.load(from: url)
+
+        let ample = DemoFixtures.hardwareSnapshot()
+        let constrainedState = MachineStateTelemetry(
+            thermalState: "serious",
+            isLowPowerModeEnabled: true,
+            powerSource: "Battery Power",
+            headroom: .constrained
+        )
+        let constrained = HardwareSnapshot(
+            silicon: ample.silicon,
+            displays: ample.displays,
+            controllers: ample.controllers,
+            os28Summary: ample.os28Summary,
+            machineState: constrainedState
+        )
+
+        let lookAmple = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Raise MSAA.",
+                changes: [ChatTuningModelChange(key: "ScreenMSAA", value: "1", reason: "looks")]
+            ),
+            document: document,
+            profile: nil,
+            unifiedMemoryGB: 64,
+            request: "make it look better",
+            snapshot: ample
+        )
+        #expect(lookAmple.changes.contains(where: { $0.key == "ScreenMSAA" && $0.toValue == "2" }))
+
+        let lookConstrained = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Raise MSAA.",
+                changes: [ChatTuningModelChange(key: "ScreenMSAA", value: "1", reason: "looks")]
+            ),
+            document: document,
+            profile: nil,
+            unifiedMemoryGB: 16,
+            request: "make it look better",
+            snapshot: constrained
+        )
+        #expect(lookConstrained.changes.contains(where: { $0.key == "ScreenMSAA" && $0.toValue == "1" }))
+
+        let smoothURL = tmp.appending(path: "smooth.ini")
+        try """
+        ScreenMSAA = "4" // 0 to 8
+        """.write(to: smoothURL, atomically: true, encoding: .utf8)
+        let smoothDocument = try GameSettingsCodec.load(from: smoothURL)
+        let smoothConstrained = ChatTuningEngine.validatedProposal(
+            model: ChatTuningModelProposal(
+                summary: "Lower MSAA.",
+                changes: [ChatTuningModelChange(key: "ScreenMSAA", value: "3", reason: "faster")]
+            ),
+            document: smoothDocument,
+            profile: nil,
+            unifiedMemoryGB: 16,
+            request: "make this run smoother",
+            snapshot: constrained
+        )
+        #expect(smoothConstrained.changes.contains(where: { $0.key == "ScreenMSAA" && $0.toValue == "2" }))
     }
 
     @Test("Already-current goal values are reported as no useful change")

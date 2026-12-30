@@ -236,6 +236,43 @@ public struct OS28FleetSummary: Codable, Sendable, Equatable {
     }
 }
 
+public enum MachineHeadroom: String, Codable, Sendable, Equatable {
+    case constrained
+    case balanced
+    case ample
+}
+
+public struct MachineStateTelemetry: Codable, Sendable, Equatable {
+    public let thermalState: String
+    public let isLowPowerModeEnabled: Bool
+    public let powerSource: String
+    public let headroom: MachineHeadroom
+
+    public init(
+        thermalState: String,
+        isLowPowerModeEnabled: Bool,
+        powerSource: String,
+        headroom: MachineHeadroom
+    ) {
+        self.thermalState = thermalState
+        self.isLowPowerModeEnabled = isLowPowerModeEnabled
+        self.powerSource = powerSource
+        self.headroom = headroom
+    }
+
+    public static let unknown = MachineStateTelemetry(
+        thermalState: "unknown",
+        isLowPowerModeEnabled: false,
+        powerSource: "unknown",
+        headroom: .balanced
+    )
+
+    public var compactLabel: String {
+        let power = isLowPowerModeEnabled ? "Low Power" : powerSource
+        return "\(thermalState) · \(power) · \(headroom.rawValue)"
+    }
+}
+
 public struct HardwareSnapshot: Codable, Sendable, Equatable {
     public let capturedAt: Date
     public let isSandboxed: Bool
@@ -243,6 +280,7 @@ public struct HardwareSnapshot: Codable, Sendable, Equatable {
     public let displays: [DisplayEDIDTelemetry]
     public let controllers: [ControllerTelemetry]
     public let os28Summary: OS28FleetSummary
+    public let machineState: MachineStateTelemetry
 
     public init(
         capturedAt: Date = .now,
@@ -250,7 +288,8 @@ public struct HardwareSnapshot: Codable, Sendable, Equatable {
         silicon: SiliconTelemetry,
         displays: [DisplayEDIDTelemetry],
         controllers: [ControllerTelemetry],
-        os28Summary: OS28FleetSummary
+        os28Summary: OS28FleetSummary,
+        machineState: MachineStateTelemetry = .unknown
     ) {
         self.capturedAt = capturedAt
         self.isSandboxed = isSandboxed
@@ -258,6 +297,7 @@ public struct HardwareSnapshot: Codable, Sendable, Equatable {
         self.displays = displays
         self.controllers = controllers
         self.os28Summary = os28Summary
+        self.machineState = machineState
     }
 
     public var primaryDisplay: DisplayEDIDTelemetry? {
@@ -271,7 +311,8 @@ public struct HardwareSnapshot: Codable, Sendable, Equatable {
             silicon: silicon,
             displays: displays,
             controllers: controllers,
-            os28Summary: summary
+            os28Summary: summary,
+            machineState: machineState
         )
     }
 }
