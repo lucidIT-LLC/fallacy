@@ -96,6 +96,7 @@ struct ChatTuningView: View {
                                     .background(active ? FLColor.accentFill : FLColor.cardSurface, in: Capsule())
                             }
                             .buttonStyle(.plain)
+                            .disabled(model.isChatThinking)
                             .help(game.rootPath)
                         }
                     }

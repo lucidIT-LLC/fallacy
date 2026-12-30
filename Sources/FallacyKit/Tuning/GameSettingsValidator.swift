@@ -50,7 +50,7 @@ public enum GameSettingsValidator {
             return GameSettingsValidationReport(accepted: [], rejected: rejected, warnings: [])
         }
 
-        let byKey = Dictionary(uniqueKeysWithValues: document.entries.map { ($0.key, $0) })
+        let byKey = Dictionary(document.entries.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
 
         for key in updates.keys.sorted() {
             guard let proposed = updates[key] else { continue }
@@ -87,7 +87,12 @@ public enum GameSettingsValidator {
         }
 
         if let profile {
-            let profileIssues = curatedIssues(profile: profile, updates: Dictionary(uniqueKeysWithValues: accepted.map { ($0.key, $0.toValue) }), unifiedMemoryGB: unifiedMemoryGB)
+            let profileIssues = curatedIssues(
+                profile: profile,
+                document: document,
+                updates: Dictionary(accepted.map { ($0.key, $0.toValue) }, uniquingKeysWith: { first, _ in first }),
+                unifiedMemoryGB: unifiedMemoryGB
+            )
             rejected.append(contentsOf: profileIssues.filter { $0.severity == .error })
             warnings.append(contentsOf: profileIssues.filter { $0.severity == .warning })
             if !profileIssues.filter({ $0.severity == .error }).isEmpty {
@@ -266,6 +271,7 @@ public enum GameSettingsValidator {
 
     private static func curatedIssues(
         profile: GameTuningProfile,
+        document: GameSettingsDocument,
         updates: [String: String],
         unifiedMemoryGB: Int
     ) -> [ProfileValidationIssue] {
@@ -280,7 +286,12 @@ public enum GameSettingsValidator {
 
         switch profile.id {
         case "rdr2":
-            issues.append(contentsOf: ProfileValidator.validateRDR2Updates(updates))
+            var merged = updates
+            if updates["dlssIndex"] != nil || updates["dlssQuality"] != nil {
+                if merged["dlssIndex"] == nil { merged["dlssIndex"] = document.valuesByKey["dlssIndex"] }
+                if merged["dlssQuality"] == nil { merged["dlssQuality"] = document.valuesByKey["dlssQuality"] }
+            }
+            issues.append(contentsOf: ProfileValidator.validateRDR2Updates(merged))
         case "kcd1":
             if updates["r_TexturesStreamPoolSize"] != nil {
                 issues.append(contentsOf: ProfileValidator.validateKCDUpdates(

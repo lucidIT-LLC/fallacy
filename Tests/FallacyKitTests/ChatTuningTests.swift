@@ -185,6 +185,8 @@ struct ChatTuningTests {
         #expect(ChatTuningEngine.sanitizeProposedValue(", 60", current: "60") == "60")
         #expect(ChatTuningEngine.sanitizeProposedValue(": 60", current: "60") == "60")
         #expect(ChatTuningEngine.sanitizeProposedValue("true", current: "on") == "on")
+        #expect(ChatTuningEngine.sanitizeProposedValue("`60`", current: "60") == "60")
+        #expect(ChatTuningEngine.sanitizeProposedValue("`on`", current: "on") == "on")
         #expect(ChatTuningEngine.sanitizeProposedValue(");", current: "2") == "")
     }
 
@@ -335,6 +337,19 @@ struct ChatTuningTests {
         """.write(to: video, atomically: true, encoding: .utf8)
         try "bind \"w\" \"+forward\"\n".write(to: bindings, atomically: true, encoding: .utf8)
         #expect(GameSettingsLocator.graphicsScore(path: video.path, readable: true) > GameSettingsLocator.graphicsScore(path: bindings.path, readable: true))
+        let liveProfile = tmp.appending(path: "My Games/Far Cry 6/gamerprofile.xml")
+        let preserved = tmp.appending(path: "Preserved Test Profile/prefix/drive_c/users/player/Documents/My Games/Far Cry 6/gamerprofile.xml")
+        try FileManager.default.createDirectory(at: liveProfile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: preserved.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let profileXML = """
+        <?xml version="1.0"?>
+        <GamerProfile>
+          <RenderProfile MotionBlur="1" FOV="100" />
+        </GamerProfile>
+        """
+        try profileXML.write(to: liveProfile, atomically: true, encoding: .utf8)
+        try profileXML.write(to: preserved, atomically: true, encoding: .utf8)
+        #expect(GameSettingsLocator.graphicsScore(path: liveProfile.path, readable: true) > GameSettingsLocator.graphicsScore(path: preserved.path, readable: true))
 
         let xmlURL = tmp.appending(path: "gamerprofile.xml")
         try """
@@ -358,6 +373,128 @@ struct ChatTuningTests {
         #expect(prompt.contains("RECENT CONVERSATION FOR THIS GAME"))
         #expect(prompt.contains("MotionBlur"))
         #expect(ChatTuningEngine.instructions.contains("make this run smoother"))
+    }
+
+    @Test("INI files with sections stay INI and keep section-qualified keys")
+    func detectsSectionedINIBeforeCFG() throws {
+        let tmp = try makeTempDir("gus")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let url = tmp.appending(path: "GameUserSettings.ini")
+        try """
+        [/Script/Engine.GameUserSettings]
+        ResolutionSizeX=1920
+        FullscreenMode=1
+
+        [ScalabilityGroups]
+        sg.ShadowQuality=2
+        """.write(to: url, atomically: true, encoding: .utf8)
+        let document = try GameSettingsCodec.load(from: url)
+        #expect(document.format == .ini)
+        #expect(document.entries.contains(where: { $0.key == "/Script/Engine.GameUserSettings.ResolutionSizeX" || $0.key == "ResolutionSizeX" }))
+        #expect(document.entries.contains(where: { $0.key.contains("ShadowQuality") }))
+        let patched = try GameSettingsCodec.patch(document: document, updates: ["sg.ShadowQuality": "1"])
+        #expect(patched.contains("sg.ShadowQuality=1") || patched.contains("sg.ShadowQuality = 1"))
+        #expect(patched.contains("ResolutionSizeX=1920"))
+    }
+
+    @Test("JSON 0 and 1 stay numbers")
+    func jsonZeroIsNotBoolean() throws {
+        let tmp = try makeTempDir("jsonnum")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let url = tmp.appending(path: "settings.json")
+        try #"{"quality":1,"enabled":true,"graphics":{"motionBlur":true}}"#.write(to: url, atomically: true, encoding: .utf8)
+        let document = try GameSettingsCodec.load(from: url)
+        #expect(document.entries.first(where: { $0.key == "quality" })?.value == "1")
+        #expect(document.entries.first(where: { $0.key == "quality" })?.kind == .integer)
+        #expect(document.entries.first(where: { $0.key == "enabled" })?.value == "true")
+        let selected = ChatTuningEngine.relevantEntries(document: document, request: "make it look better")
+        #expect(selected.contains(where: { $0.key == "graphics.motionBlur" }))
+    }
+
+    @Test("Named XML Attr settings keep their own names")
+    func namedAttrXMLDoesNotCollapse() throws {
+        let tmp = try makeTempDir("kcdattr")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let url = tmp.appending(path: "attributes.xml")
+        try """
+        <?xml version="1.0"?>
+        <Attributes>
+          <Attr name="r_TexturesStreamPoolSize" value="512" />
+          <Attr name="r_MotionBlur" value="1" />
+        </Attributes>
+        """.write(to: url, atomically: true, encoding: .utf8)
+        let document = try GameSettingsCodec.load(from: url)
+        #expect(document.entries.contains(where: { $0.key == "r_TexturesStreamPoolSize" && $0.value == "512" }))
+        #expect(document.entries.contains(where: { $0.key == "r_MotionBlur" && $0.value == "1" }))
+        #expect(!document.entries.contains(where: { $0.key == "Attr" }))
+        let patched = try GameSettingsCodec.patch(document: document, updates: ["r_MotionBlur": "0"])
+        #expect(patched.contains(#"name="r_MotionBlur" value="0""#))
+        #expect(patched.contains(#"name="r_TexturesStreamPoolSize" value="512""#))
+    }
+
+    @Test("Repeated KeyValues keys do not crash validation")
+    func duplicateKeyValuesAreSafe() throws {
+        let tmp = try makeTempDir("kv")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let url = tmp.appending(path: "config.cfg")
+        try """
+        "config"
+        {
+          "setting.mat_vsync" "1"
+          "VideoConfig"
+          {
+            "setting.mat_vsync" "0"
+          }
+        }
+        """.write(to: url, atomically: true, encoding: .utf8)
+        let document = try GameSettingsCodec.load(from: url)
+        #expect(document.entries.filter { $0.key == "setting.mat_vsync" }.count == 1)
+        let report = GameSettingsValidator.validate(document: document, updates: ["setting.mat_vsync": "1"])
+        #expect(report.rejected.isEmpty)
+        let patched = try GameSettingsCodec.patch(document: document, updates: ["setting.mat_vsync": "0"])
+        #expect(patched.contains(#""setting.mat_vsync" "0""#))
+    }
+
+    @Test("RDR2 DLSS invariant uses the current file values")
+    func rdr2InvariantReadsCurrentDocument() throws {
+        let tmp = try makeTempDir("rdr2dlss")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let xmlURL = tmp.appending(path: "system.xml")
+        try """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rage__fwuiSystemSettingsCollection>
+          <graphics>
+            <dlssIndex value="1" />
+            <dlssQuality value="2" />
+          </graphics>
+        </rage__fwuiSystemSettingsCollection>
+        """.write(to: xmlURL, atomically: true, encoding: .utf8)
+        let document = try GameSettingsCodec.load(from: xmlURL)
+        let snapshot = HardwareProbe.capture(includeBookmarkedOS28Audit: false)
+        let profile = try #require(WorkbenchCatalog.profiles(for: snapshot).first(where: { $0.id == "rdr2" }))
+        let report = GameSettingsValidator.validate(
+            document: document,
+            updates: ["dlssIndex": "0"],
+            profile: profile
+        )
+        #expect(report.rejected.contains(where: { $0.code == "RDR2_DLSS_BLACK_VIEWPORT" }))
+    }
+
+    @Test("Backup snapshots stay listable when the game ID contains a path")
+    func pathGameIDsRemainListable() throws {
+        let tmp = try makeTempDir("backup")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let config = tmp.appending(path: "config.ini")
+        try bo3INI.write(to: config, atomically: true, encoding: .utf8)
+        let store = BackupStore(rootURL: tmp.appending(path: "Backups"))
+        let snap = try store.createSnapshot(
+            gameID: "native-/tmp/example/Call of Duty",
+            gameTitle: "Call of Duty Black Ops III",
+            files: [config],
+            reason: "test"
+        )
+        #expect(!snap.id.contains("/"))
+        #expect(store.listSnapshots().contains(where: { $0.id == snap.id }))
     }
 
     private func writeApp(at url: URL, category: String) throws {

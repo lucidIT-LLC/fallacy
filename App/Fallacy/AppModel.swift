@@ -645,6 +645,8 @@ final class AppModel {
     var selectedChatSettingsPath: String?
     var locatedChatSettings: [LocatedGameSettings] = []
     var pendingChatProposal: ChatTuningProposal?
+    private var pendingChatProposalPath: String?
+    private var pendingChatProposalGameID: String?
     var lastChatSnapshotID: String?
     var chatNeedsSettingsFile: Bool = false
     var chatUnavailableReason: String?
@@ -681,8 +683,10 @@ final class AppModel {
                 selectedChatSettingsChoices.append(inspected)
             }
             chatUnavailableReason = inspected.unavailableReason
-            chatNeedsSettingsFile = false
+            chatNeedsSettingsFile = inspected.unavailableReason != nil
             pendingChatProposal = nil
+            pendingChatProposalPath = nil
+            pendingChatProposalGameID = nil
             return
         }
         let matches: [LocatedGameSettings]
@@ -700,8 +704,11 @@ final class AppModel {
         let chosen = matches.first(where: { $0.path == selectedChatSettingsPath })
             ?? locatedChatSettings.first(where: { $0.path == selectedChatSettingsPath })
         chatUnavailableReason = chosen?.unavailableReason
-        chatNeedsSettingsFile = matches.isEmpty
+        let hasReadable = matches.contains(where: { $0.unavailableReason == nil })
+        chatNeedsSettingsFile = !hasReadable || chosen?.unavailableReason != nil
         pendingChatProposal = nil
+        pendingChatProposalPath = nil
+        pendingChatProposalGameID = nil
     }
 
     func selectChatGame(_ id: String) {
@@ -712,6 +719,8 @@ final class AppModel {
         selectedChatSettingsPath = nil
         userPointedChatSettingsPath = nil
         pendingChatProposal = nil
+        pendingChatProposalPath = nil
+        pendingChatProposalGameID = nil
         chatMessages = chatMessagesByGameID[id] ?? []
         refreshChatSettings()
     }
@@ -719,6 +728,8 @@ final class AppModel {
     func selectChatSettingsFile(_ path: String) {
         selectedChatSettingsPath = path
         pendingChatProposal = nil
+        pendingChatProposalPath = nil
+        pendingChatProposalGameID = nil
         refreshChatSettings()
         selectedChatSettingsPath = path
     }
@@ -782,8 +793,10 @@ final class AppModel {
             return
         }
 
+        let requestGameID = selectedChatGame?.id ?? "settings"
+        let requestPath = path
         do {
-            let document = try GameSettingsCodec.load(from: URL(fileURLWithPath: path))
+            let document = try GameSettingsCodec.load(from: URL(fileURLWithPath: requestPath))
             if !document.isReadable {
                 let reason = document.unavailableReason ?? "These settings are binary or encrypted."
                 chatUnavailableReason = reason
@@ -791,7 +804,7 @@ final class AppModel {
                 return
             }
             let profile = selectedChatGame?.profileID.flatMap { id in profiles.first(where: { $0.id == id }) }
-            let gameID = selectedChatGame?.id ?? "settings"
+            let gameID = requestGameID
             let others = selectedChatSettingsChoices
                 .filter { $0.path != path && $0.unavailableReason == nil }
                 .prefix(3)
@@ -804,7 +817,14 @@ final class AppModel {
                 conversation: chatConversationByGameID[gameID] ?? [],
                 otherDocuments: others
             )
+            guard selectedChatGameID == requestGameID || (selectedChatGameID == nil && requestGameID == "settings"),
+                  selectedChatSettingsPath == requestPath else {
+                chatMessages.append(WasTriageMessage(role: .notice, text: "That proposal was for a different game or settings file, so Fallacy left it unapplied."))
+                return
+            }
             pendingChatProposal = proposal
+            pendingChatProposalPath = requestPath
+            pendingChatProposalGameID = requestGameID
             var turns = chatConversationByGameID[gameID] ?? []
             turns.append(ChatTuningTurn(
                 request: q,
@@ -833,16 +853,24 @@ final class AppModel {
 
     func approvePendingChatProposal() {
         guard let proposal = pendingChatProposal, !proposal.changes.isEmpty else { return }
-        guard let path = selectedChatSettingsPath else { return }
+        guard let path = pendingChatProposalPath ?? selectedChatSettingsPath else { return }
+        guard pendingChatProposalGameID == nil || pendingChatProposalGameID == (selectedChatGame?.id ?? "settings"),
+              path == selectedChatSettingsPath else {
+            pendingChatProposal = nil
+            pendingChatProposalPath = nil
+            pendingChatProposalGameID = nil
+            chatMessages.append(WasTriageMessage(role: .notice, text: "That proposal no longer matches the selected game or settings file."))
+            return
+        }
         do {
             let document = try GameSettingsCodec.load(from: URL(fileURLWithPath: path))
-            let updates = Dictionary(uniqueKeysWithValues: proposal.changes.map { ($0.key, $0.toValue) })
+            let updates = Dictionary(proposal.changes.map { ($0.key, $0.toValue) }, uniquingKeysWith: { first, _ in first })
             let game = selectedChatGame
             let profile = game?.profileID.flatMap { id in profiles.first(where: { $0.id == id }) }
             let result = try GameSettingsApplier.apply(
                 document: document,
                 updates: updates,
-                gameID: profile?.id ?? game?.id ?? "settings",
+                gameID: profile?.id ?? BackupStore.pathSafeID(game?.id ?? "settings"),
                 gameTitle: game?.title ?? document.url.deletingLastPathComponent().lastPathComponent,
                 backupStore: backupStore,
                 bookmarks: bookmarks,
@@ -852,6 +880,8 @@ final class AppModel {
             )
             lastChatSnapshotID = result.snapshot.id
             pendingChatProposal = nil
+            pendingChatProposalPath = nil
+            pendingChatProposalGameID = nil
             snapshots = backupStore.listSnapshots()
             chatMessages.append(WasTriageMessage(role: .was, text: "Saved. You can undo this from Snapshots or with Undo.", backend: .appleFoundationModels))
             log(source: "CHAT", message: "Applied \(result.changes.count) approved setting(s) with backup \(result.snapshot.id).", tone: .ready)
@@ -863,6 +893,8 @@ final class AppModel {
 
     func dismissPendingChatProposal() {
         pendingChatProposal = nil
+        pendingChatProposalPath = nil
+        pendingChatProposalGameID = nil
         chatMessages.append(WasTriageMessage(role: .notice, text: "No settings were changed."))
     }
 

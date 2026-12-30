@@ -211,6 +211,12 @@ public enum GameSettingsLocator {
             score -= 25
         }
         if name == "config.cfg" { score -= 8 }
+        if name.hasSuffix(".reg") { score -= 20 }
+        let loweredPath = path.lowercased()
+        if loweredPath.contains("preserved") || loweredPath.contains("/prefix/") {
+            score -= 15
+        }
+        if loweredPath.contains("/my games/") { score += 10 }
         if let document = try? GameSettingsCodec.load(from: URL(fileURLWithPath: path)), document.isReadable {
             let tokens = ["motionblur", "vsync", "shadow", "texture", "fov", "fps", "msaa", "quality"]
             score += document.entries.filter { entry in

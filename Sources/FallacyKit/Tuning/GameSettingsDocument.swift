@@ -48,7 +48,7 @@ public struct GameSettingsDocument: Sendable, Equatable {
     }
 
     public var valuesByKey: [String: String] {
-        Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0.value) })
+        Dictionary(entries.map { ($0.key, $0.value) }, uniquingKeysWith: { first, _ in first })
     }
 
     public init(
@@ -181,6 +181,9 @@ public enum GameSettingsCodec {
         if looksLikeKeyValues(text) {
             return .keyValues
         }
+        if ["ini", "conf"].contains(ext) || looksLikeINI(text) && text.contains("[") {
+            return .ini
+        }
         if ext == "cfg" || looksLikeCFG(text) {
             return .cfg
         }
@@ -292,12 +295,16 @@ public enum GameSettingsCodec {
                 add(match[1], match[2])
             }
         default:
-            for match in matches(pattern: #"<([A-Za-z_][\w:.-]*)\b[^>]*\bvalue="([^"]*)""#, in: xml) {
-                add(match[1], match[2])
-            }
             for match in matches(pattern: #"<([A-Za-z_][\w:.-]*)\b([^>]*)/?>"#, in: xml) {
                 let element = match[1]
                 let attrs = match[2]
+                let named = matches(pattern: #"\bname="([^"]+)""#, in: attrs).first?[1]
+                let value = matches(pattern: #"\bvalue="([^"]*)""#, in: attrs).first?[1]
+                if let named, let value {
+                    add(named, value)
+                } else if let value {
+                    add(element, value)
+                }
                 for attr in matches(pattern: #"\b([A-Za-z_][\w:.-]*)="([^"]*)""#, in: attrs) {
                     let name = attr[1]
                     if ["value", "id", "type", "name", "template"].contains(name) { continue }
@@ -348,21 +355,20 @@ public enum GameSettingsCodec {
     }
 
     private static func stringifyJSON(_ value: Any?) -> String {
-        switch value {
-        case let bool as Bool:
-            return bool ? "true" : "false"
-        case let number as NSNumber:
+        guard let value else { return "" }
+        if let number = value as? NSNumber {
             if CFGetTypeID(number) == CFBooleanGetTypeID() {
                 return number.boolValue ? "true" : "false"
             }
             return number.stringValue
-        case let string as String:
-            return string
-        case .none:
-            return ""
-        default:
-            return String(describing: value!)
         }
+        if let bool = value as? Bool {
+            return bool ? "true" : "false"
+        }
+        if let string = value as? String {
+            return string
+        }
+        return String(describing: value)
     }
 
     private static func parseINI(_ text: String) -> [GameSettingsEntry] {
@@ -428,9 +434,9 @@ public enum GameSettingsCodec {
     }
 
     private static func parseKeyValues(_ text: String) -> [GameSettingsEntry] {
-        matches(pattern: #""([^"]+)"\s+"([^"]*)""#, in: text).map { match in
+        uniqued(matches(pattern: #""([^"]+)"\s+"([^"]*)""#, in: text).map { match in
             GameSettingsEntry(key: match[1], value: match[2], kind: kind(of: match[2]))
-        }
+        })
     }
 
     private static func parseWineRegistry(_ text: String) -> [GameSettingsEntry] {
@@ -485,11 +491,16 @@ public enum GameSettingsCodec {
     // MARK: - Patch helpers
 
     private static func patchXML(document: GameSettingsDocument, updates: [String: String]) throws -> String {
+        let namedSettings = namedAttributeSettings(in: document.originalText)
         let tagValueKeys = Set(matches(pattern: #"<([A-Za-z_][\w:.-]*)\b[^>]*\bvalue=""#, in: document.originalText).map { $0[1] })
+            .subtracting(Set(namedSettings.values.map(\.element)))
         var tagUpdates: [String: String] = [:]
+        var namedUpdates: [String: [String: String]] = [:]
         var attributeUpdates: [String: String] = [:]
         for (key, value) in updates {
-            if tagValueKeys.contains(key) {
+            if let named = namedSettings[key] {
+                namedUpdates["\(named.element)\u{1f}\(named.keyAttr)", default: [:]][key] = value
+            } else if tagValueKeys.contains(key) {
                 tagUpdates[key] = value
             } else {
                 attributeUpdates[key] = value
@@ -499,11 +510,33 @@ public enum GameSettingsCodec {
         if !tagUpdates.isEmpty {
             result = try XMLPatcher.patch(xml: result, updates: tagUpdates, style: .tagValueAttribute)
         }
+        for (group, groupUpdates) in namedUpdates {
+            let parts = group.split(separator: "\u{1f}", maxSplits: 1).map(String.init)
+            guard parts.count == 2 else { continue }
+            result = try XMLPatcher.patch(
+                xml: result,
+                updates: groupUpdates,
+                style: .namedAttrElement(elementName: parts[0], keyAttribute: parts[1])
+            )
+        }
         if !attributeUpdates.isEmpty {
             result = try patchXMLAttributes(xml: result, updates: attributeUpdates)
         }
         try XMLPatcher.validateXML(result)
         return result
+    }
+
+    private static func namedAttributeSettings(in xml: String) -> [String: (element: String, keyAttr: String)] {
+        var map: [String: (element: String, keyAttr: String)] = [:]
+        for match in matches(pattern: #"<([A-Za-z_][\w:.-]*)\b([^>]*)/?>"#, in: xml) {
+            let attrs = match[2]
+            guard let name = matches(pattern: #"\bname="([^"]+)""#, in: attrs).first?[1],
+                  matches(pattern: #"\bvalue=""#, in: attrs).isEmpty == false else { continue }
+            if map[name] == nil {
+                map[name] = (match[1], "name")
+            }
+        }
+        return map
     }
 
     private static func patchXMLAttributes(xml: String, updates: [String: String]) throws -> String {
@@ -577,7 +610,7 @@ public enum GameSettingsCodec {
             comment = String(rest[commentRange.lowerBound...])
         }
         let rendered = quoted ? "\"\(newValue)\"" : newValue
-        let spacer = leading.isEmpty ? " " : String(leading)
+        let spacer = String(leading)
         return prefix + spacer + rendered + comment
     }
 
@@ -589,10 +622,10 @@ public enum GameSettingsCodec {
             let pattern = "(\"\(escaped)\"\\s+\")([^\"]*)(\")"
             guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
             let range = NSRange(result.startIndex..<result.endIndex, in: result)
-            if regex.firstMatch(in: result, range: range) != nil {
+            if let first = regex.firstMatch(in: result, range: range) {
                 result = regex.stringByReplacingMatches(
                     in: result,
-                    range: range,
+                    range: first.range,
                     withTemplate: "$1\(escapeRegexReplacement(newValue))$3"
                 )
             }

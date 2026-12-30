@@ -127,6 +127,13 @@ public struct BackupStore: Sendable {
         return copied
     }
 
+    public static func pathSafeID(_ gameID: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+        let mapped = gameID.unicodeScalars.map { allowed.contains($0) ? Character($0) : Character("-") }
+        let collapsed = String(mapped)
+        return collapsed.isEmpty ? "settings" : collapsed
+    }
+
     public static func sha256Hex(of data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -145,7 +152,7 @@ public struct BackupStore: Sendable {
     ) throws -> BackupSnapshot {
         let fm = FileManager.default
         let stamp = Self.timestampID()
-        let snapshotID = "\(gameID)-\(stamp)-\(UUID().uuidString.prefix(6).lowercased())"
+        let snapshotID = "\(Self.pathSafeID(gameID))-\(stamp)-\(UUID().uuidString.prefix(6).lowercased())"
         let folderURL = rootURL.appending(path: snapshotID)
         try fm.createDirectory(at: folderURL, withIntermediateDirectories: true)
 

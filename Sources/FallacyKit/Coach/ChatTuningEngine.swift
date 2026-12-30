@@ -82,6 +82,7 @@ public struct ChatTuningEngine: Sendable {
     You tune Mac game settings. Players often ask for a goal, such as "make this run smoother" or "make it look better", not only a literal setting name.
     For a smoother goal, prefer safer performance changes: cap a high frame rate, turn on vsync if that helps, and lower expensive graphics options that already exist.
     For a better-looking goal, raise existing quality options a step without inventing keys.
+    Read each setting's comment. If the comment says lower numbers are higher quality, a better-looking goal lowers that number and a smoother goal raises it.
     If the player follows up with "a bit less" or "a bit more", adjust the previous proposal in that direction.
     Propose changes only to keys listed in RECOGNIZED SETTINGS. Leave every other key alone.
     Do not invent keys. Keep the same value type. Prefer small, safe changes.
@@ -248,7 +249,7 @@ public struct ChatTuningEngine: Sendable {
 
     public static func sanitizeProposedValue(_ raw: String, current: String) -> String {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        value = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`"))
         while let first = value.first, ",:=".contains(first) {
             value = String(value.dropFirst()).trimmingCharacters(in: .whitespaces)
         }
